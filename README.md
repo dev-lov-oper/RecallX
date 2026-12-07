@@ -16,6 +16,30 @@ the current relative path, and its outcome. The total includes removal of stale
 files. A file error is recorded in SQLite and the run continues with the next file.
 The command exits with code 0 for success, 1 for indexing errors, and 130 for interruption.
 
+## Search an index
+
+Start the API from the project root. Set `RECALLX_DATA_DIR` to the same directory
+used with the indexer's `--data-dir`. Both default to `data`.
+
+```powershell
+$env:RECALLX_DATA_DIR = ".\data"
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+In another terminal, send a natural-language query to `POST /search`.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search -ContentType application/json -Body '{"query":"How do I recover my account?","limit":5}'
+```
+
+The `results` array contains one entry per matching chunk, ordered by descending
+cosine similarity. Each entry includes the absolute and relative file paths, a
+snippet of up to 320 characters, the score, file and directory IDs, file kind and
+extension, modification time in nanoseconds, chunk number, and the full chunk's
+character offsets. Multiple chunks can match from one file. The default limit
+is 5 and the allowed range is 1–100. An empty index returns an empty array.
+Search uses the cached indexing model and checks file eligibility in SQLite.
+
 ## Text embeddings
 
 Install the backend dependencies with `python -m pip install -r requirements.txt`.

@@ -1,5 +1,6 @@
 """SQLite catalog of selected roots and their authoritative file indexing state."""
 
+import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -91,6 +92,16 @@ class MetadataStore:
                 FROM files JOIN directories ON directories.id=files.directory_id
                 WHERE files.id=?
             """, (file_id,)).fetchone()
+
+    def indexed_files(self, file_ids):
+        """Fetch authoritative metadata for a batch of search candidates."""
+        with closing(self._connect()) as db:
+            rows = db.execute("""
+                SELECT files.*, directories.path AS root_path
+                FROM files JOIN directories ON directories.id=files.directory_id
+                WHERE files.status='indexed' AND files.id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(set(file_ids))),))
+            return {row["id"]: row for row in rows}
 
     def observe(self, run, file, digest, error=None):
         """Commit pending before any vector mutation. Return ID and whether work is needed."""

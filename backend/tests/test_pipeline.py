@@ -13,6 +13,8 @@ class PipelineTest(TestCase):
         from backend.app.embeddings import TextEmbedder
         from backend.app.metadata import MetadataStore
         from backend.app.vector_store import TextChunkStore
+        from backend.app.main import create_app
+        from fastapi.testclient import TestClient
 
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
         root = base / "sample"
@@ -41,3 +43,15 @@ class PipelineTest(TestCase):
             query = TextEmbedder(local_files_only=True).embed_query("I forgot my password")
             hit, = vectors.search(query, limit=1)
             self.assertEqual(hit.chunk.file_id, note_id)
+        with TestClient(create_app(data)) as client:
+            response = client.post("/search", json={"query": "I forgot my login credentials", "limit": 3})
+            self.assertEqual(response.status_code, 200)
+            results = response.json()["results"]
+            self.assertEqual(len(results), 3)
+            self.assertEqual(results[0]["path"], str(root / "notes.md"))
+            self.assertEqual(results[0]["file_id"], note_id)
+            text = (root / "notes.md").read_text()
+            first = results[0]
+            self.assertEqual(first["snippet"], text[first["start_char"]:first["end_char"]][:320])
+            scores = [r["score"] for r in results]
+            self.assertEqual(scores, sorted(scores, reverse=True))

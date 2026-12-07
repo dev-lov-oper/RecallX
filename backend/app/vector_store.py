@@ -70,6 +70,9 @@ class TextChunkStore:
     def close(self) -> None:
         self._client.close()
 
+    def count(self) -> int:
+        return self._collection.count()
+
     def upsert(self, items: Iterable[EmbeddedChunk]) -> None:
         """Insert or update by (file ID, chunk number). Completed batches can be retried."""
         for batch in batched(items, self._batch_size):
