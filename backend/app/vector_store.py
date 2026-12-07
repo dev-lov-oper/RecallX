@@ -93,13 +93,17 @@ class TextChunkStore:
         chunk = _restore_chunk(rows["documents"][0], rows["metadatas"][0])
         return EmbeddedChunk(chunk, rows["embeddings"][0].tolist())
 
-    def search(self, vector: list[float], limit: int = 5) -> list[SearchHit]:
+    def search(self, vector: list[float], limit: int = 5, *,
+               where: dict | None = None) -> list[SearchHit]:
         """Retrieve nearest chunks in ascending cosine-distance order."""
         if limit < 1:
             raise ValueError("limit must be positive")
+        if where is not None and (not isinstance(where, dict) or not where):
+            raise ValueError("where must be a non-empty dictionary")
         _check_vector(vector)
+        kwargs = {} if where is None else {"where": where}
         rows = self._collection.query(query_embeddings=[vector], n_results=limit,
-                                      include=["documents", "metadatas", "distances"])
+                                      include=["documents", "metadatas", "distances"], **kwargs)
         return [
             SearchHit(_restore_chunk(document, metadata), distance)
             for document, metadata, distance in zip(

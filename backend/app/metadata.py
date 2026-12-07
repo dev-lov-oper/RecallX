@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -35,6 +36,26 @@ CREATE TABLE IF NOT EXISTS files (
 
 class SupersededRun(RuntimeError):
     """A newer scan owns this directory's indexing state."""
+
+
+def _matches_project(row: sqlite3.Row, target: int | Path | str) -> bool:
+    if isinstance(target, int):
+        return row["id"] == target
+    if isinstance(target, Path):
+        return row["path_key"] == os.path.normcase(os.path.normpath(target))
+    return os.path.normcase(Path(row["path"]).name) == os.path.normcase(target)
+
+
+def _matches_directory(root_path: str, relative_path: str, target: Path | tuple[str, ...]) -> bool:
+    if isinstance(target, Path):
+        parent = (Path(root_path) / relative_path).parent
+        target_parts = target.parts
+    else:
+        parent = Path(relative_path).parent
+        target_parts = target
+    parent_parts = tuple(os.path.normcase(part) for part in parent.parts)
+    normalized_target = tuple(os.path.normcase(part) for part in target_parts)
+    return parent_parts[:len(normalized_target)] == normalized_target
 
 
 class MetadataStore:
@@ -102,6 +123,46 @@ class MetadataStore:
                 WHERE files.status='indexed' AND files.id IN (SELECT value FROM json_each(?))
             """, (json.dumps(list(set(file_ids))),))
             return {row["id"]: row for row in rows}
+
+    def project_summaries(self) -> list[sqlite3.Row]:
+        """Return indexed roots and their searchable file counts."""
+        with closing(self._connect()) as db:
+            return db.execute("""
+                SELECT directories.id, directories.path, directories.status, directories.error,
+                       COUNT(CASE WHEN files.status='indexed' THEN 1 END) AS indexed_files
+                FROM directories
+                LEFT JOIN files ON files.directory_id=directories.id
+                GROUP BY directories.id
+                ORDER BY directories.id
+            """).fetchall()
+
+    def filter_file_ids(self, *, projects: Sequence[int | Path | str] = (),
+                        directories: Sequence[Path | tuple[str, ...]] = ()) -> list[str]:
+        """Return indexed file IDs matching optional project and directory filters."""
+        with closing(self._connect()) as db:
+            params: list[str] = []
+            clauses = ["files.status='indexed'"]
+            if projects:
+                dir_rows = db.execute("SELECT id, path, path_key FROM directories ORDER BY id").fetchall()
+                dir_ids = [row["id"] for row in dir_rows
+                           if any(_matches_project(row, target) for target in projects)]
+                if not dir_ids:
+                    return []
+                clauses.append("files.directory_id IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(dir_ids))
+            where_sql = " AND ".join(clauses)
+            rows = db.execute(f"""
+                SELECT files.id, files.relative_path, directories.path AS root_path
+                FROM files JOIN directories ON directories.id=files.directory_id
+                WHERE {where_sql}
+                ORDER BY files.id
+            """, params)
+            if not directories:
+                return [row["id"] for row in rows]
+            return [row["id"] for row in rows if any(
+                _matches_directory(row["root_path"], row["relative_path"], target)
+                for target in directories
+            )]
 
     def observe(self, run, file, digest, error=None):
         """Commit pending before any vector mutation. Return ID and whether work is needed."""
