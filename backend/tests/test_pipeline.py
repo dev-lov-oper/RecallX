@@ -91,3 +91,12 @@ class PipelineTest(TestCase):
             kw_files = client.get("/search/keyword/files", params={"query": "notes.md"})
             self.assertEqual(kw_files.status_code, 200)
             self.assertEqual(kw_files.json()["results"][0]["file_id"], note_id)
+            # Representative hybrid queries: natural-language paraphrase + exact symbol.
+            hybrid_nl = client.post("/search/hybrid", json={"query": "I forgot my login credentials", "limit": 5})
+            self.assertEqual(hybrid_nl.status_code, 200)
+            nl_results = hybrid_nl.json()["results"]
+            self.assertEqual(nl_results[0]["file_id"], note_id)
+            self.assertEqual(len({(r["file_id"], r["chunk_number"]) for r in nl_results}), len(nl_results))
+            hybrid_sym = client.get("/search/hybrid/files", params={"query": "square"})
+            self.assertEqual(hybrid_sym.status_code, 200)
+            self.assertEqual(Path(hybrid_sym.json()["results"][0]["relative_path"]), Path("src/math.py"))

@@ -12,7 +12,15 @@ from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, 
 from .embeddings import TextEmbedder
 from .keyword_store import KeywordChunkStore, KeywordHit
 from .metadata import MetadataStore
-from .ranking import RankingConfig, RankingStrategy, group_by_file, rank_chunks
+from .ranking import (
+    FusionStrategy,
+    HybridConfig,
+    RankingConfig,
+    RankingStrategy,
+    fuse_results,
+    group_by_file,
+    rank_chunks,
+)
 from .scanner import SOURCE, TEXT
 from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
@@ -229,12 +237,16 @@ class SearchRequest(BaseModel):
     min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     ranking_strategy: RankingStrategy | None = None
     snippet_length: int = Field(default=320, ge=40, le=1000, strict=True)
+    fusion_strategy: FusionStrategy = "rrf"
+    rrf_k: int = Field(default=60, ge=1, le=1000, strict=True)
+    semantic_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    keyword_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
 
-    @field_validator("min_score", mode="before")
+    @field_validator("min_score", "semantic_weight", "keyword_weight", mode="before")
     @classmethod
-    def _validate_min_score(cls, value):
+    def _validate_non_bool_float(cls, value):
         if isinstance(value, bool):
-            raise ValueError("min_score must be a number, not a boolean")
+            raise ValueError("numeric field must be a number, not a boolean")
         return value
 
     @field_validator("project", mode="before")
@@ -285,6 +297,8 @@ class SearchRequest(BaseModel):
         before_ns = _parse_modified_timestamp(self.modified_before, end_of_day=True, label="modified_before")
         if after_ns is not None and before_ns is not None and after_ns > before_ns:
             raise ValueError("modified_after must not be later than modified_before")
+        if self.semantic_weight + self.keyword_weight <= 0.0:
+            raise ValueError("semantic_weight + keyword_weight must be positive")
         return self
 
 
@@ -523,17 +537,20 @@ def _should_stop_batch(ranked: list, *, needed: int, need_file_pool: bool,
 def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
                             catalog: MetadataStore, vectors: TextChunkStore, *,
                             config: RankingConfig, snippet_config: SnippetConfig,
-                            for_files: bool) -> list:
+                            for_files: bool, needed_override: int | None = None,
+                            resolved_filters: tuple[bool, dict] | None = None) -> list:
     count = vectors.count()
     if not count:
         return []
-    early_empty, filter_args = _resolve_filters(request, catalog)
+    early_empty, filter_args = resolved_filters if resolved_filters is not None else _resolve_filters(request, catalog)
     if early_empty:
         return []
     where = _build_chroma_where(**filter_args)
     vector = get_encoder().embed_query(request.query)
-    needed = request.offset + request.limit + 1
-    need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
+    needed = needed_override or (request.offset + request.limit + 1)
+    need_file_pool = (needed_override is None) and (
+        for_files or request.group_by_file or config.max_chunks_per_file is not None
+    )
     initial = max(needed * 4, 20) if need_file_pool else needed
     candidates = min(initial, count)
     while True:
@@ -547,7 +564,8 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
             if (row := files.get(hit.chunk.file_id)) is not None
             and hit.chunk.file.modified_ns == row["modified_ns"]
         ]
-        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=request.group_by_file)
+        group_files = False if needed_override is not None else request.group_by_file
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
         if _should_stop_batch(
             ranked, needed=needed, need_file_pool=need_file_pool, config=config,
             fetch_limit=candidates, count=count, hits_count=len(hits),
@@ -626,20 +644,25 @@ def search_paginated(request: SearchRequest, get_encoder: Callable[[], TextEmbed
 
 def _collect_keyword_results(request: SearchRequest, catalog: MetadataStore,
                              keywords: KeywordChunkStore, *, config: RankingConfig,
-                             snippet_config: SnippetConfig, for_files: bool) -> list:
+                             snippet_config: SnippetConfig, for_files: bool,
+                             needed_override: int | None = None,
+                             resolved_filters: tuple[bool, dict] | None = None) -> list:
     count = keywords.count()
     if not count:
         return []
-    early_empty, filter_args = _resolve_filters(request, catalog)
+    early_empty, filter_args = resolved_filters if resolved_filters is not None else _resolve_filters(request, catalog)
     if early_empty:
         return []
-    needed = request.offset + request.limit + 1
-    need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
+    needed = needed_override or (request.offset + request.limit + 1)
+    need_file_pool = (needed_override is None) and (
+        for_files or request.group_by_file or config.max_chunks_per_file is not None
+    )
     fetch_limit = min(max(needed * 4, 50) if need_file_pool else needed, count)
     while True:
         hits = keywords.search(request.query, limit=fetch_limit, **filter_args)
         raw_results = [_keyword_hit_to_result(hit, request.query, snippet_config) for hit in hits]
-        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=request.group_by_file)
+        group_files = False if needed_override is not None else request.group_by_file
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
         below_min = bool(hits and config.min_score is not None and hits[-1].score < config.min_score)
         if _should_stop_batch(
             ranked, needed=needed, need_file_pool=need_file_pool, config=config,
@@ -670,6 +693,109 @@ def keyword_search_files(request: SearchRequest, catalog: MetadataStore, keyword
     snippet_config = _resolve_snippet_config(request, snippet=snippet)
     groups = _collect_keyword_results(
         request, catalog, keywords, config=config, snippet_config=snippet_config, for_files=True
+    )
+    page, has_more = _paginate(groups, request)
+    return FileSearchResponse(
+        results=[_to_file_result(group) for group in page],
+        limit=request.limit,
+        offset=request.offset,
+        has_more=has_more,
+    )
+
+
+def _resolve_hybrid_config(request: SearchRequest, hybrid: HybridConfig | None = None) -> HybridConfig:
+    if hybrid is not None:
+        return hybrid
+    return HybridConfig(
+        strategy=request.fusion_strategy,
+        rrf_k=request.rrf_k,
+        semantic_weight=request.semantic_weight,
+        keyword_weight=request.keyword_weight,
+    )
+
+
+def _collect_hybrid_results(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    config: RankingConfig,
+    hybrid_config: HybridConfig,
+    snippet_config: SnippetConfig,
+    for_files: bool,
+) -> list:
+    resolved = _resolve_filters(request, catalog)
+    if resolved[0]:
+        return []
+    needed = request.offset + request.limit + 1
+    pool_needed = max(needed * 4, 40)
+    candidate_ranking = RankingConfig(strategy="max", deduplicate_chunks=config.deduplicate_chunks)
+
+    semantic_items = (
+        _collect_ranked_results(
+            request, get_encoder, catalog, vectors,
+            config=candidate_ranking, snippet_config=snippet_config,
+            for_files=False, needed_override=pool_needed, resolved_filters=resolved,
+        )
+        if hybrid_config.semantic_weight > 0.0
+        else []
+    )
+    keyword_items = (
+        _collect_keyword_results(
+            request, catalog, keywords,
+            config=candidate_ranking, snippet_config=snippet_config,
+            for_files=False, needed_override=pool_needed, resolved_filters=resolved,
+        )
+        if hybrid_config.keyword_weight > 0.0
+        else []
+    )
+    fused = fuse_results(semantic_items, keyword_items, hybrid_config)
+    return _rank_batch(fused, config, for_files=for_files, group_files=request.group_by_file)
+
+
+def hybrid_search(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    ranking: RankingConfig | None = None,
+    hybrid: HybridConfig | None = None,
+    snippet: SnippetConfig | None = None,
+) -> PaginatedSearchResponse:
+    """Combine semantic vector retrieval and SQLite FTS5 keyword retrieval using configurable fusion."""
+    config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
+    hybrid_config = _resolve_hybrid_config(request, hybrid=hybrid)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    ranked = _collect_hybrid_results(
+        request, get_encoder, catalog, vectors, keywords,
+        config=config, hybrid_config=hybrid_config, snippet_config=snippet_config, for_files=False,
+    )
+    page, has_more = _paginate(ranked, request)
+    return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def hybrid_search_files(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    ranking: RankingConfig | None = None,
+    hybrid: HybridConfig | None = None,
+    snippet: SnippetConfig | None = None,
+) -> FileSearchResponse:
+    """Combine semantic and keyword retrieval and group fused results by file."""
+    config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
+    hybrid_config = _resolve_hybrid_config(request, hybrid=hybrid)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    groups = _collect_hybrid_results(
+        request, get_encoder, catalog, vectors, keywords,
+        config=config, hybrid_config=hybrid_config, snippet_config=snippet_config, for_files=True,
     )
     page, has_more = _paginate(groups, request)
     return FileSearchResponse(

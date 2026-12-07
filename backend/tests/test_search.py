@@ -108,6 +108,12 @@ class SearchTest(TestCase):
                     {"query": "hello", "modified_before": "1969-12-31"},
                     {"query": "hello", "modified_after": "2026-12-09", "modified_before": "2026-12-01"},
                     {"query": "hello", "modified_after": 200, "modified_before": 100},
+                    {"query": "hello", "fusion_strategy": "bad"},
+                    {"query": "hello", "rrf_k": 0},
+                    {"query": "hello", "rrf_k": True},
+                    {"query": "hello", "semantic_weight": -1},
+                    {"query": "hello", "keyword_weight": True},
+                    {"query": "hello", "semantic_weight": 0, "keyword_weight": 0},
                 ):
                     self.assertEqual(client.post("/search", json=body).status_code, 422, msg=body)
                 self.assertEqual(client.get("/search", params={"query": "  "}).status_code, 422)
@@ -477,6 +483,82 @@ class SearchTest(TestCase):
                         client.get("/search/keyword", params={"query": "oauth", "extension": ".exe"}).status_code,
                         422,
                     )
+
+    def test_hybrid_search_rrf_deduplication_and_filtering(self):
+        from backend.app.indexing import index_directory
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data = base / "data"
+            proj = base / "HybridRepo"
+            (proj / "src").mkdir(parents=True)
+            (proj / "docs").mkdir(parents=True)
+            # Semantic vector will prefer docs/overview.md, while FTS5 matches src/dual.py.
+            (proj / "docs" / "overview.md").write_text("General resilience backoff guide for clients.\n")
+            (proj / "src" / "retry.py").write_text(
+                "def calculate_retry_backoff(attempt):\n    return attempt * 2\n"
+            )
+            (proj / "src" / "dual.py").write_text(
+                "def retry_policy_handler():\n    # retry policy with calculate_retry_backoff\n    return True\n"
+            )
+
+            catalog = MetadataStore(data / "catalog.sqlite3")
+            vectors_by_name = {
+                "overview.md": _vec(0),
+                "dual.py": _vec(0, 1, 0.2),
+                "retry.py": _vec(1),
+            }
+            dummy_embedder = Mock()
+            dummy_embedder.embed_chunks.side_effect = lambda chunks: [
+                EmbeddedChunk(chunk, vectors_by_name[chunk.file.relative_path.name])
+                for chunk in chunks
+            ]
+            with closing(TextChunkStore(data / "chroma")) as vectors:
+                index_directory(proj, catalog, dummy_embedder, vectors, project="HybridRepo")
+
+            with patch("backend.app.main.TextEmbedder") as model:
+                model.return_value.embed_query.return_value = _vec(0)
+                with TestClient(create_app(data)) as client:
+                    # Dual-signal query: dual.py ranks #1 via RRF and is never duplicated.
+                    rrf = client.post(
+                        "/search/hybrid",
+                        json={"query": "retry policy", "limit": 5},
+                    ).json()
+                    ids = [(r["file_id"], r["chunk_number"]) for r in rrf["results"]]
+                    self.assertEqual(len(ids), len(set(ids)))
+                    self.assertEqual(Path(rrf["results"][0]["relative_path"]), Path("src/dual.py"))
+
+                    # Exact symbol query finds calculate_retry_backoff in both src/*.py files via FTS5.
+                    symbol = client.get(
+                        "/search/hybrid",
+                        params={"query": "calculate_retry_backoff", "extension": ".py"},
+                    ).json()
+                    self.assertEqual(
+                        {Path(r["relative_path"]) for r in symbol["results"]},
+                        {Path("src/dual.py"), Path("src/retry.py")},
+                    )
+
+                    # File-grouped hybrid search with weighted_score and pagination.
+                    grouped = client.post(
+                        "/search/hybrid/files",
+                        json={
+                            "query": "retry policy",
+                            "fusion_strategy": "weighted_score",
+                            "semantic_weight": 0.7,
+                            "keyword_weight": 0.3,
+                            "limit": 1,
+                            "offset": 0,
+                        },
+                    ).json()
+                    self.assertTrue(grouped["has_more"])
+                    self.assertEqual(len(grouped["results"]), 1)
+
+                    page2 = client.get(
+                        "/search/hybrid/files",
+                        params={"query": "retry policy", "limit": 1, "offset": 1},
+                    ).json()
+                    self.assertEqual(len(page2["results"]), 1)
+                    self.assertNotEqual(page2["results"][0]["file_id"], grouped["results"][0]["file_id"])
 
     def test_extension_category_and_modification_date_filters_with_chromadb(self):
         from datetime import datetime, timezone

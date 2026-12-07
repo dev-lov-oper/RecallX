@@ -1,12 +1,14 @@
 """Modular similarity filtering, deduplication, and file-level ranking for RecallX."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Literal
 
 RankingStrategy = Literal["max", "boosted_max", "average"]
 RANKING_STRATEGIES: tuple[RankingStrategy, ...] = ("max", "boosted_max", "average")
+FusionStrategy = Literal["rrf", "weighted_score"]
+FUSION_STRATEGIES: tuple[FusionStrategy, ...] = ("rrf", "weighted_score")
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,27 @@ class RankedFileGroup:
     file_id: str
     score: float
     chunks: tuple
+
+
+@dataclass(frozen=True)
+class HybridConfig:
+    """Configurable parameters for merging semantic and keyword candidates."""
+
+    strategy: FusionStrategy = "rrf"
+    rrf_k: int = 60
+    semantic_weight: float = 1.0
+    keyword_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.strategy not in FUSION_STRATEGIES:
+            raise ValueError(f"strategy must be one of {FUSION_STRATEGIES}")
+        if type(self.rrf_k) is not int or self.rrf_k < 1:
+            raise ValueError("rrf_k must be a positive integer")
+        for name, weight in (("semantic_weight", self.semantic_weight), ("keyword_weight", self.keyword_weight)):
+            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not isfinite(weight) or weight < 0.0:
+                raise ValueError(f"{name} must be a non-negative finite number")
+        if self.semantic_weight + self.keyword_weight <= 0.0:
+            raise ValueError("semantic_weight + keyword_weight must be positive")
 
 
 def score_file(chunk_scores: Sequence[float], config: RankingConfig) -> float:
@@ -122,3 +145,56 @@ def rank_chunks(items: Sequence, config: RankingConfig, *, group_files: bool = F
     if not group_files:
         return deduplicate_results(items, config)
     return [chunk for group in group_by_file(items, config) for chunk in group.chunks]
+
+
+def _with_score(item, score: float):
+    if hasattr(item, "model_copy"):
+        return item.model_copy(update={"score": score})
+    return replace(item, score=score)
+
+
+def _dedupe_by_chunk(items: Sequence) -> list:
+    ordered = sorted(items, key=lambda item: (-item.score, item.file_id, item.chunk_number))
+    seen: set[tuple[str, int]] = set()
+    unique: list = []
+    for item in ordered:
+        key = (item.file_id, item.chunk_number)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def fuse_results(semantic_items: Sequence, keyword_items: Sequence, config: HybridConfig) -> list:
+    """Merge semantic and keyword candidates without duplicates using RRF or weighted scores."""
+    sem_list = _dedupe_by_chunk(semantic_items)
+    kw_list = _dedupe_by_chunk(keyword_items)
+    if not sem_list and not kw_list:
+        return []
+
+    sem_by_key = {(item.file_id, item.chunk_number): (rank, item) for rank, item in enumerate(sem_list, 1)}
+    kw_by_key = {(item.file_id, item.chunk_number): (rank, item) for rank, item in enumerate(kw_list, 1)}
+    all_keys = list(dict.fromkeys([*sem_by_key.keys(), *kw_by_key.keys()]))
+    max_rrf = (config.semantic_weight + config.keyword_weight) / (config.rrf_k + 1)
+    total_weight = config.semantic_weight + config.keyword_weight
+
+    fused: list = []
+    for key in all_keys:
+        sem_entry = sem_by_key.get(key)
+        kw_entry = kw_by_key.get(key)
+        if config.strategy == "rrf":
+            raw_score = 0.0
+            if sem_entry is not None:
+                raw_score += config.semantic_weight / (config.rrf_k + sem_entry[0])
+            if kw_entry is not None:
+                raw_score += config.keyword_weight / (config.rrf_k + kw_entry[0])
+            score = raw_score / max_rrf
+        else:
+            sem_score = max(0.0, sem_entry[1].score) if sem_entry is not None else 0.0
+            kw_score = max(0.0, kw_entry[1].score) if kw_entry is not None else 0.0
+            score = (config.semantic_weight * sem_score + config.keyword_weight * kw_score) / total_weight
+        representative = sem_entry[1] if sem_entry is not None else kw_entry[1]
+        fused.append(_with_score(representative, score))
+
+    fused.sort(key=lambda item: (-item.score, item.file_id, item.chunk_number))
+    return fused

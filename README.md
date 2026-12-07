@@ -53,9 +53,12 @@ group matching chunks per file, and rank files using configurable scoring
 `max_chunks_per_file`). Use `POST /search/keyword`, `GET /search/keyword`,
 `POST /search/keyword/files`, or `GET /search/keyword/files` for exact SQLite FTS5
 keyword search across identifiers, function names, filenames, and technical terms
-without invoking vector search or embeddings. `GET /projects` lists indexed
-projects and file counts, and `GET /health` reports service readiness. An empty
-index returns an empty array.
+without invoking vector search or embeddings. Use `POST /search/hybrid`,
+`GET /search/hybrid`, `POST /search/hybrid/files`, or `GET /search/hybrid/files`
+to combine semantic and keyword retrieval using `fusion_strategy` (`rrf` or
+`weighted_score`), `rrf_k`, `semantic_weight`, and `keyword_weight`.
+`GET /projects` lists indexed projects and file counts, and `GET /health` reports
+service readiness. An empty index returns an empty array.
 Search uses the cached indexing model and checks file eligibility in SQLite.
 
 ## Text embeddings

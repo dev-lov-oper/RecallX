@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from threading import Lock
 
-from fastapi import FastAPI, HTTPException, Path as ApiPath, Query
+from fastapi import Depends, FastAPI, HTTPException, Path as ApiPath, Query
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, StrictStr, ValidationError, field_validator
 
@@ -20,6 +20,8 @@ from .search import (
     ProjectsResponse,
     SearchRequest,
     SearchResponse,
+    hybrid_search,
+    hybrid_search_files,
     keyword_search,
     keyword_search_files,
     search,
@@ -43,22 +45,26 @@ def _collapse_query_param(values: list | None):
     return values[0] if len(values) == 1 else values
 
 
-def _build_query_request(
-    query: str,
-    limit: int,
-    offset: int,
-    project: list[str] | None,
-    file_type: list[str] | None,
-    extension: list[str] | None,
-    category: list[str] | None,
-    directory: list[str] | None,
-    modified_after: str | None,
-    modified_before: str | None,
-    group_by_file: bool,
-    max_chunks_per_file: int | None,
-    min_score: float | None,
-    ranking_strategy: str | None,
-    snippet_length: int,
+def _query_search_request(
+    query: str = Query(...),
+    limit: int = Query(default=5),
+    offset: int = Query(default=0),
+    project: list[str] | None = Query(default=None),
+    file_type: list[str] | None = Query(default=None),
+    extension: list[str] | None = Query(default=None),
+    category: list[str] | None = Query(default=None),
+    directory: list[str] | None = Query(default=None),
+    modified_after: str | None = Query(default=None),
+    modified_before: str | None = Query(default=None),
+    group_by_file: bool = Query(default=False),
+    max_chunks_per_file: int | None = Query(default=None),
+    min_score: float | None = Query(default=None),
+    ranking_strategy: str | None = Query(default=None),
+    snippet_length: int = Query(default=320),
+    fusion_strategy: str = Query(default="rrf"),
+    rrf_k: int = Query(default=60),
+    semantic_weight: float = Query(default=1.0),
+    keyword_weight: float = Query(default=1.0),
 ) -> SearchRequest:
     parsed_projects = (
         None if project is None else _collapse_query_param([_parse_query_int_or_str(p) for p in project])
@@ -82,6 +88,10 @@ def _build_query_request(
             min_score=min_score,
             ranking_strategy=ranking_strategy,
             snippet_length=snippet_length,
+            fusion_strategy=fusion_strategy,
+            rrf_k=rrf_k,
+            semantic_weight=semantic_weight,
+            keyword_weight=keyword_weight,
         )
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
@@ -227,28 +237,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         return _run_backend(lambda: search(request, *resources()))
 
     @app.get("/search")
-    def search_chunks_get(
-        query: str = Query(...),
-        limit: int = Query(default=5),
-        offset: int = Query(default=0),
-        project: list[str] | None = Query(default=None),
-        file_type: list[str] | None = Query(default=None),
-        extension: list[str] | None = Query(default=None),
-        category: list[str] | None = Query(default=None),
-        directory: list[str] | None = Query(default=None),
-        modified_after: str | None = Query(default=None),
-        modified_before: str | None = Query(default=None),
-        group_by_file: bool = Query(default=False),
-        max_chunks_per_file: int | None = Query(default=None),
-        min_score: float | None = Query(default=None),
-        ranking_strategy: str | None = Query(default=None),
-        snippet_length: int = Query(default=320),
-    ) -> PaginatedSearchResponse:
-        request = _build_query_request(
-            query, limit, offset, project, file_type, extension, category, directory,
-            modified_after, modified_before, group_by_file, max_chunks_per_file,
-            min_score, ranking_strategy, snippet_length,
-        )
+    def search_chunks_get(request: SearchRequest = Depends(_query_search_request)) -> PaginatedSearchResponse:
         return _run_backend(lambda: search_paginated(request, *resources()))
 
     @app.post("/search/files")
@@ -256,27 +245,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         return _run_backend(lambda: search_files(request, *resources()))
 
     @app.get("/search/files")
-    def search_grouped_files_get(
-        query: str = Query(...),
-        limit: int = Query(default=5),
-        offset: int = Query(default=0),
-        project: list[str] | None = Query(default=None),
-        file_type: list[str] | None = Query(default=None),
-        extension: list[str] | None = Query(default=None),
-        category: list[str] | None = Query(default=None),
-        directory: list[str] | None = Query(default=None),
-        modified_after: str | None = Query(default=None),
-        modified_before: str | None = Query(default=None),
-        max_chunks_per_file: int | None = Query(default=None),
-        min_score: float | None = Query(default=None),
-        ranking_strategy: str | None = Query(default=None),
-        snippet_length: int = Query(default=320),
-    ) -> FileSearchResponse:
-        request = _build_query_request(
-            query, limit, offset, project, file_type, extension, category, directory,
-            modified_after, modified_before, True, max_chunks_per_file,
-            min_score, ranking_strategy, snippet_length,
-        )
+    def search_grouped_files_get(request: SearchRequest = Depends(_query_search_request)) -> FileSearchResponse:
         return _run_backend(lambda: search_files(request, *resources()))
 
     @app.post("/search/keyword")
@@ -286,27 +255,8 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
 
     @app.get("/search/keyword")
     def search_keyword_chunks_get(
-        query: str = Query(...),
-        limit: int = Query(default=5),
-        offset: int = Query(default=0),
-        project: list[str] | None = Query(default=None),
-        file_type: list[str] | None = Query(default=None),
-        extension: list[str] | None = Query(default=None),
-        category: list[str] | None = Query(default=None),
-        directory: list[str] | None = Query(default=None),
-        modified_after: str | None = Query(default=None),
-        modified_before: str | None = Query(default=None),
-        group_by_file: bool = Query(default=False),
-        max_chunks_per_file: int | None = Query(default=None),
-        min_score: float | None = Query(default=None),
-        ranking_strategy: str | None = Query(default=None),
-        snippet_length: int = Query(default=320),
+        request: SearchRequest = Depends(_query_search_request),
     ) -> PaginatedSearchResponse:
-        request = _build_query_request(
-            query, limit, offset, project, file_type, extension, category, directory,
-            modified_after, modified_before, group_by_file, max_chunks_per_file,
-            min_score, ranking_strategy, snippet_length,
-        )
         _, catalog, _ = resources()
         return _run_backend(lambda: keyword_search(request, catalog, keyword_store()))
 
@@ -317,28 +267,34 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
 
     @app.get("/search/keyword/files")
     def search_keyword_files_get(
-        query: str = Query(...),
-        limit: int = Query(default=5),
-        offset: int = Query(default=0),
-        project: list[str] | None = Query(default=None),
-        file_type: list[str] | None = Query(default=None),
-        extension: list[str] | None = Query(default=None),
-        category: list[str] | None = Query(default=None),
-        directory: list[str] | None = Query(default=None),
-        modified_after: str | None = Query(default=None),
-        modified_before: str | None = Query(default=None),
-        max_chunks_per_file: int | None = Query(default=None),
-        min_score: float | None = Query(default=None),
-        ranking_strategy: str | None = Query(default=None),
-        snippet_length: int = Query(default=320),
+        request: SearchRequest = Depends(_query_search_request),
     ) -> FileSearchResponse:
-        request = _build_query_request(
-            query, limit, offset, project, file_type, extension, category, directory,
-            modified_after, modified_before, True, max_chunks_per_file,
-            min_score, ranking_strategy, snippet_length,
-        )
         _, catalog, _ = resources()
         return _run_backend(lambda: keyword_search_files(request, catalog, keyword_store()))
+
+    @app.post("/search/hybrid")
+    def search_hybrid_chunks(request: SearchRequest) -> PaginatedSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        return _run_backend(lambda: hybrid_search(request, get_encoder, catalog, vectors, keyword_store()))
+
+    @app.get("/search/hybrid")
+    def search_hybrid_chunks_get(
+        request: SearchRequest = Depends(_query_search_request),
+    ) -> PaginatedSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        return _run_backend(lambda: hybrid_search(request, get_encoder, catalog, vectors, keyword_store()))
+
+    @app.post("/search/hybrid/files")
+    def search_hybrid_files(request: SearchRequest) -> FileSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        return _run_backend(lambda: hybrid_search_files(request, get_encoder, catalog, vectors, keyword_store()))
+
+    @app.get("/search/hybrid/files")
+    def search_hybrid_files_get(
+        request: SearchRequest = Depends(_query_search_request),
+    ) -> FileSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        return _run_backend(lambda: hybrid_search_files(request, get_encoder, catalog, vectors, keyword_store()))
 
     return app
 
