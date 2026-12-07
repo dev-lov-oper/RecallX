@@ -83,6 +83,28 @@ class IndexingTest(TestCase):
             self.catalog.finish(old, "stale failure")
         self.assertEqual(self.catalog.directories()[0]["status"], "indexed")
 
+    def test_progress_on_extractor_failure_and_continuation(self):
+        from backend.app.extractors import extract_bytes
+
+        def extract(file, data):
+            if file.path == self.file:
+                raise ValueError("invalid document")
+            return extract_bytes(file, data)
+
+        events = []
+        (self.root / "second.txt").write_text("still index this")
+        with patch("backend.app.indexing.extract_bytes", side_effect=extract):
+            directory_id = index_directory(self.root, self.catalog, self.embedder, self.vectors,
+                                           on_progress=events.append)
+        self.assertEqual(events[0].stage, "scanning")
+        outcomes = [event for event in events if event.outcome]
+        self.assertEqual([(e.completed, e.total, e.outcome) for e in outcomes],
+                         [(1, 2, "error"), (2, 2, "indexed")])
+        self.assertEqual(outcomes[0].path, self.file.relative_to(self.root))
+        self.assertIn("invalid document", outcomes[0].error)
+        self.assertEqual((events[-1].stage, events[-1].errors), ("completed_with_errors", 1))
+        self.assertEqual([r["status"] for r in self.catalog.files(directory_id)], ["error", "indexed"])
+
     def test_interrupted_vector_write_replays_after_restart(self):
         self.vectors.upsert.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):

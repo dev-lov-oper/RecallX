@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS files (
 """
 
 
+class SupersededRun(RuntimeError):
+    """A newer scan owns this directory's indexing state."""
+
+
 class MetadataStore:
     def __init__(self, database: Path | str):
         self.database = Path(database).absolute()
@@ -53,7 +57,7 @@ class MetadataStore:
             if run is not None and not db.execute(
                 "SELECT 1 FROM directories WHERE id=? AND generation=?", run
             ).fetchone():
-                raise RuntimeError("A newer scan has superseded this run")
+                raise SupersededRun("A newer scan has superseded this run")
             yield db
 
     def start(self, root):

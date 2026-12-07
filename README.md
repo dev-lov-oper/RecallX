@@ -1,6 +1,21 @@
 # RecallX
 A local-first AI-powered search engine that helps you find information across your computer's files using natural language. Search inside documents, codebases, images, screenshots, and scanned PDFs using semantic search, OCR, and visual embeddings.
 
+## Run the indexing pipeline
+
+From the project root, use the backend virtual environment to index a selected directory.
+This example uses PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --data-dir ".\data"
+```
+
+Add `--offline` to use the cached embedding model. Reuse the same data directory
+for incremental indexing. Progress shows completed and total file operations,
+the current relative path, and its outcome. The total includes removal of stale
+files. A file error is recorded in SQLite and the run continues with the next file.
+The command exits with code 0 for success, 1 for indexing errors, and 130 for interruption.
+
 ## Text embeddings
 
 Install the backend dependencies with `python -m pip install -r requirements.txt`.
