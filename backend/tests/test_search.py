@@ -92,6 +92,8 @@ class SearchTest(TestCase):
                     {"query": "hello", "min_score": True},
                     {"query": "hello", "min_score": 1.5},
                     {"query": "hello", "ranking_strategy": "invalid"},
+                    {"query": "hello", "snippet_length": 10},
+                    {"query": "hello", "snippet_length": True},
                 ):
                     self.assertEqual(client.post("/search", json=body).status_code, 422, msg=body)
                 self.assertEqual(client.get("/search", params={"query": "  "}).status_code, 422)
@@ -264,3 +266,50 @@ class SearchTest(TestCase):
                         [r["file_id"] for r in chunk_grouped],
                         [rich_id, rich_id, rich_id, isolated_id],
                     )
+
+    def test_contextual_snippet_offsets_and_highlighting_in_api(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            proj = (base / "Docs").resolve()
+            catalog = MetadataStore(data / "catalog.sqlite3")
+            run = catalog.start(proj)
+            long_text = ("unrelated intro words " * 25) + "Reset forgotten recovery token via email." + (" tail words" * 20)
+            rel = Path("guides/auth.md")
+            scanned = ScannedFile(proj / rel, rel, "text", ".md", len(long_text), 55)
+            file_id, _ = catalog.observe(run, scanned, "hash-auth")
+            with catalog.write(run) as db:
+                db.execute("UPDATE files SET status='indexed' WHERE id=?", (file_id,))
+            with closing(TextChunkStore(data / "chroma")) as store:
+                store.upsert([EmbeddedChunk(
+                    TextChunk(file_id, scanned, 3, 1000, 1000 + len(long_text), long_text, "utf-8", "ok"),
+                    _vec(0),
+                )])
+            catalog.finish(run)
+
+            with patch("backend.app.main.TextEmbedder") as model:
+                model.return_value.embed_query.return_value = _vec(0)
+                with TestClient(create_app(data)) as client:
+                    hit, = client.post(
+                        "/search",
+                        json={"query": "recovery token", "snippet_length": 120},
+                    ).json()["results"]
+                    self.assertEqual(hit["path"], str(proj / rel))
+                    self.assertEqual(hit["chunk_number"], 3)
+                    self.assertGreater(hit["snippet_start_char"], 1000)
+                    self.assertEqual(
+                        hit["snippet"],
+                        long_text[hit["snippet_start_char"] - 1000:hit["snippet_end_char"] - 1000],
+                    )
+                    self.assertIn("<mark>recovery</mark>", hit["highlighted_snippet"])
+                    self.assertIn("<mark>token</mark>", hit["highlighted_snippet"])
+                    self.assertEqual([h["text"] for h in hit["highlights"]], ["recovery", "token"])
+
+                    file_hit, = client.get(
+                        "/search/files",
+                        params={"query": "recovery token", "snippet_length": 120},
+                    ).json()["results"]
+                    self.assertEqual(file_hit["path"], str(proj / rel))
+                    chunk_hit, = file_hit["chunks"]
+                    self.assertEqual(chunk_hit["chunk_number"], 3)
+                    self.assertEqual(chunk_hit["highlighted_snippet"], hit["highlighted_snippet"])

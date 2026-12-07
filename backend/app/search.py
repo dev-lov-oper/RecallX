@@ -11,6 +11,7 @@ from .embeddings import TextEmbedder
 from .metadata import MetadataStore
 from .ranking import RankingConfig, RankingStrategy, group_by_file, rank_chunks
 from .scanner import SOURCE, TEXT
+from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
 
 SUPPORTED_KINDS = ("text", "source")
@@ -129,6 +130,7 @@ class SearchRequest(BaseModel):
     max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
     min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     ranking_strategy: RankingStrategy | None = None
+    snippet_length: int = Field(default=320, ge=40, le=1000, strict=True)
 
     @field_validator("min_score", mode="before")
     @classmethod
@@ -156,6 +158,12 @@ class SearchRequest(BaseModel):
         return value
 
 
+class HighlightSpan(BaseModel):
+    start: int
+    end: int
+    text: str
+
+
 class SearchResult(BaseModel):
     file_id: str
     directory_id: int
@@ -168,6 +176,10 @@ class SearchResult(BaseModel):
     start_char: int
     end_char: int
     snippet: str
+    highlighted_snippet: str
+    highlights: list[HighlightSpan]
+    snippet_start_char: int
+    snippet_end_char: int
     score: float
 
 
@@ -187,6 +199,10 @@ class FileChunkMatch(BaseModel):
     start_char: int
     end_char: int
     snippet: str
+    highlighted_snippet: str
+    highlights: list[HighlightSpan]
+    snippet_start_char: int
+    snippet_end_char: int
     score: float
 
 
@@ -240,15 +256,20 @@ def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
     )
 
 
-def _hit_to_result(hit, row) -> SearchResult:
+def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
     chunk = hit.chunk
+    contextual = generate_snippet(chunk.text, query, base_char=chunk.start_char, config=snippet_config)
     return SearchResult(
         file_id=row["id"], directory_id=row["directory_id"],
         path=str(Path(row["root_path"]) / row["relative_path"]),
         relative_path=row["relative_path"], kind=chunk.file.kind,
         extension=chunk.file.extension, modified_ns=row["modified_ns"],
         chunk_number=chunk.chunk_number, start_char=chunk.start_char,
-        end_char=chunk.end_char, snippet=chunk.text[:320],
+        end_char=chunk.end_char, snippet=contextual.text,
+        highlighted_snippet=contextual.highlighted_text,
+        highlights=[HighlightSpan(start=h.start, end=h.end, text=h.text) for h in contextual.highlights],
+        snippet_start_char=contextual.start_char,
+        snippet_end_char=contextual.end_char,
         score=1.0 - hit.distance,
     )
 
@@ -262,7 +283,8 @@ def _below_min_score(hits: list, min_score: float | None) -> bool:
 
 def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
                             catalog: MetadataStore, vectors: TextChunkStore, *,
-                            config: RankingConfig, for_files: bool) -> list:
+                            config: RankingConfig, snippet_config: SnippetConfig,
+                            for_files: bool) -> list:
     count = vectors.count()
     if not count:
         return []
@@ -286,7 +308,7 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
         )
         files = catalog.indexed_files(hit.chunk.file_id for hit in hits) if hits else {}
         raw_results = [
-            _hit_to_result(hit, row)
+            _hit_to_result(hit, row, request.query, snippet_config)
             for hit in hits
             if (row := files.get(hit.chunk.file_id)) is not None
             and hit.chunk.file.modified_ns == row["modified_ns"]
@@ -328,6 +350,10 @@ def _to_file_result(group) -> FileSearchResult:
                 start_char=chunk.start_char,
                 end_char=chunk.end_char,
                 snippet=chunk.snippet,
+                highlighted_snippet=chunk.highlighted_snippet,
+                highlights=chunk.highlights,
+                snippet_start_char=chunk.snippet_start_char,
+                snippet_end_char=chunk.snippet_end_char,
                 score=chunk.score,
             )
             for chunk in group.chunks
@@ -335,27 +361,47 @@ def _to_file_result(group) -> FileSearchResult:
     )
 
 
+def _resolve_snippet_config(request: SearchRequest, snippet: SnippetConfig | None = None) -> SnippetConfig:
+    if snippet is not None:
+        return snippet
+    return SnippetConfig(
+        max_length=request.snippet_length,
+        context_padding=min(120, request.snippet_length // 3),
+    )
+
+
 def search(request: SearchRequest, get_encoder: Callable[[], TextEmbedder], catalog: MetadataStore,
-           vectors: TextChunkStore, *, ranking: RankingConfig | None = None) -> SearchResponse:
+           vectors: TextChunkStore, *, ranking: RankingConfig | None = None,
+           snippet: SnippetConfig | None = None) -> SearchResponse:
     return SearchResponse(results=search_paginated(
-        request, get_encoder, catalog, vectors, ranking=ranking
+        request, get_encoder, catalog, vectors, ranking=ranking, snippet=snippet
     ).results)
 
 
 def search_paginated(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
                      catalog: MetadataStore, vectors: TextChunkStore, *,
-                     ranking: RankingConfig | None = None) -> PaginatedSearchResponse:
+                     ranking: RankingConfig | None = None,
+                     snippet: SnippetConfig | None = None) -> PaginatedSearchResponse:
     config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
-    ranked = _collect_ranked_results(request, get_encoder, catalog, vectors, config=config, for_files=False)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    ranked = _collect_ranked_results(
+        request, get_encoder, catalog, vectors,
+        config=config, snippet_config=snippet_config, for_files=False,
+    )
     page, has_more = _paginate(ranked, request)
     return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
 
 
 def search_files(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
                  catalog: MetadataStore, vectors: TextChunkStore, *,
-                 ranking: RankingConfig | None = None) -> FileSearchResponse:
+                 ranking: RankingConfig | None = None,
+                 snippet: SnippetConfig | None = None) -> FileSearchResponse:
     config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
-    groups = _collect_ranked_results(request, get_encoder, catalog, vectors, config=config, for_files=True)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    groups = _collect_ranked_results(
+        request, get_encoder, catalog, vectors,
+        config=config, snippet_config=snippet_config, for_files=True,
+    )
     page, has_more = _paginate(groups, request)
     return FileSearchResponse(
         results=[_to_file_result(group) for group in page],

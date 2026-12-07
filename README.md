@@ -34,9 +34,11 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search -ContentType ap
 
 The `results` array contains one entry per matching chunk, ordered by descending
 cosine similarity. Each entry includes the absolute and relative file paths, a
-snippet of up to 320 characters, the score, file and directory IDs, file kind and
-extension, modification time in nanoseconds, chunk number, and the full chunk's
-character offsets. Multiple chunks can match from one file. `limit` defaults to 5
+contextual `snippet` (default 320 chars, configurable via `snippet_length`),
+`highlighted_snippet` with `<mark>` term highlights, `highlights` character spans,
+snippet character offsets (`snippet_start_char`, `snippet_end_char`), the score,
+file and directory IDs, file kind and extension, modification time in nanoseconds,
+chunk number, and the full chunk's character offsets. Multiple chunks can match from one file. `limit` defaults to 5
 (1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
 `limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
 (directory ID, project folder name, or root path), `file_type` (`text`, `source`,

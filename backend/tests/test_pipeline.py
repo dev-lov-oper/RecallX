@@ -53,6 +53,12 @@ class PipelineTest(TestCase):
             text = (root / "notes.md").read_text()
             first = results[0]
             self.assertEqual(first["snippet"], text[first["start_char"]:first["end_char"]][:320])
+            self.assertIn("<mark>login</mark>", first["highlighted_snippet"])
+            self.assertGreaterEqual(first["snippet_start_char"], first["start_char"])
+            self.assertEqual(
+                first["snippet"],
+                text[first["snippet_start_char"]:first["snippet_end_char"]],
+            )
             scores = [r["score"] for r in results]
             self.assertEqual(scores, sorted(scores, reverse=True))
             projects = client.get("/projects").json()["projects"]

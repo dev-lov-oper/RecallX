@@ -50,6 +50,7 @@ def _build_query_request(
     max_chunks_per_file: int | None,
     min_score: float | None,
     ranking_strategy: str | None,
+    snippet_length: int,
 ) -> SearchRequest:
     parsed_projects = (
         None if project is None else _collapse_query_param([_parse_query_project(p) for p in project])
@@ -66,6 +67,7 @@ def _build_query_request(
             max_chunks_per_file=max_chunks_per_file,
             min_score=min_score,
             ranking_strategy=ranking_strategy,
+            snippet_length=snippet_length,
         )
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
@@ -151,10 +153,11 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         max_chunks_per_file: int | None = Query(default=None),
         min_score: float | None = Query(default=None),
         ranking_strategy: str | None = Query(default=None),
+        snippet_length: int = Query(default=320),
     ) -> PaginatedSearchResponse:
         request = _build_query_request(
             query, limit, offset, project, file_type, directory,
-            group_by_file, max_chunks_per_file, min_score, ranking_strategy,
+            group_by_file, max_chunks_per_file, min_score, ranking_strategy, snippet_length,
         )
         return _run_backend(lambda: search_paginated(request, *resources()))
 
@@ -173,10 +176,11 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         max_chunks_per_file: int | None = Query(default=None),
         min_score: float | None = Query(default=None),
         ranking_strategy: str | None = Query(default=None),
+        snippet_length: int = Query(default=320),
     ) -> FileSearchResponse:
         request = _build_query_request(
             query, limit, offset, project, file_type, directory,
-            True, max_chunks_per_file, min_score, ranking_strategy,
+            True, max_chunks_per_file, min_score, ranking_strategy, snippet_length,
         )
         return _run_backend(lambda: search_files(request, *resources()))
 
