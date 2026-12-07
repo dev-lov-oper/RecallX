@@ -67,7 +67,14 @@ class PipelineTest(TestCase):
             self.assertEqual(projects[0]["indexed_files"], 2)
             filtered = client.get(
                 "/search",
-                params={"query": "square number", "file_type": ".py", "directory": "src", "limit": 1},
+                params={
+                    "query": "square number",
+                    "category": "source",
+                    "extension": ".py",
+                    "directory": "src",
+                    "modified_after": "2020-01-01",
+                    "limit": 1,
+                },
             )
             self.assertEqual(filtered.status_code, 200)
             payload = filtered.json()

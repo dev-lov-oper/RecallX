@@ -26,7 +26,7 @@ from .search import (
 from .vector_store import TextChunkStore
 
 
-def _parse_query_project(raw: str) -> int | str:
+def _parse_query_int_or_str(raw: str) -> int | str:
     stripped = raw.strip()
     digits = stripped[1:] if stripped.startswith(("-", "+")) else stripped
     if digits.isdigit() and digits.isascii():
@@ -46,7 +46,11 @@ def _build_query_request(
     offset: int,
     project: list[str] | None,
     file_type: list[str] | None,
+    extension: list[str] | None,
+    category: list[str] | None,
     directory: list[str] | None,
+    modified_after: str | None,
+    modified_before: str | None,
     group_by_file: bool,
     max_chunks_per_file: int | None,
     min_score: float | None,
@@ -54,8 +58,10 @@ def _build_query_request(
     snippet_length: int,
 ) -> SearchRequest:
     parsed_projects = (
-        None if project is None else _collapse_query_param([_parse_query_project(p) for p in project])
+        None if project is None else _collapse_query_param([_parse_query_int_or_str(p) for p in project])
     )
+    parsed_after = None if modified_after is None else _parse_query_int_or_str(modified_after)
+    parsed_before = None if modified_before is None else _parse_query_int_or_str(modified_before)
     try:
         return SearchRequest(
             query=query,
@@ -63,7 +69,11 @@ def _build_query_request(
             offset=offset,
             project=parsed_projects,
             file_type=_collapse_query_param(file_type),
+            extension=_collapse_query_param(extension),
+            category=_collapse_query_param(category),
             directory=_collapse_query_param(directory),
+            modified_after=parsed_after,
+            modified_before=parsed_before,
             group_by_file=group_by_file,
             max_chunks_per_file=max_chunks_per_file,
             min_score=min_score,
@@ -212,7 +222,11 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         offset: int = Query(default=0),
         project: list[str] | None = Query(default=None),
         file_type: list[str] | None = Query(default=None),
+        extension: list[str] | None = Query(default=None),
+        category: list[str] | None = Query(default=None),
         directory: list[str] | None = Query(default=None),
+        modified_after: str | None = Query(default=None),
+        modified_before: str | None = Query(default=None),
         group_by_file: bool = Query(default=False),
         max_chunks_per_file: int | None = Query(default=None),
         min_score: float | None = Query(default=None),
@@ -220,8 +234,9 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         snippet_length: int = Query(default=320),
     ) -> PaginatedSearchResponse:
         request = _build_query_request(
-            query, limit, offset, project, file_type, directory,
-            group_by_file, max_chunks_per_file, min_score, ranking_strategy, snippet_length,
+            query, limit, offset, project, file_type, extension, category, directory,
+            modified_after, modified_before, group_by_file, max_chunks_per_file,
+            min_score, ranking_strategy, snippet_length,
         )
         return _run_backend(lambda: search_paginated(request, *resources()))
 
@@ -236,15 +251,20 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         offset: int = Query(default=0),
         project: list[str] | None = Query(default=None),
         file_type: list[str] | None = Query(default=None),
+        extension: list[str] | None = Query(default=None),
+        category: list[str] | None = Query(default=None),
         directory: list[str] | None = Query(default=None),
+        modified_after: str | None = Query(default=None),
+        modified_before: str | None = Query(default=None),
         max_chunks_per_file: int | None = Query(default=None),
         min_score: float | None = Query(default=None),
         ranking_strategy: str | None = Query(default=None),
         snippet_length: int = Query(default=320),
     ) -> FileSearchResponse:
         request = _build_query_request(
-            query, limit, offset, project, file_type, directory,
-            True, max_chunks_per_file, min_score, ranking_strategy, snippet_length,
+            query, limit, offset, project, file_type, extension, category, directory,
+            modified_after, modified_before, True, max_chunks_per_file,
+            min_score, ranking_strategy, snippet_length,
         )
         return _run_backend(lambda: search_files(request, *resources()))
 

@@ -94,11 +94,31 @@ class SearchTest(TestCase):
                     {"query": "hello", "ranking_strategy": "invalid"},
                     {"query": "hello", "snippet_length": 10},
                     {"query": "hello", "snippet_length": True},
+                    {"query": "hello", "extension": ""},
+                    {"query": "hello", "extension": "source"},
+                    {"query": "hello", "extension": ".exe"},
+                    {"query": "hello", "extension": []},
+                    {"query": "hello", "category": ""},
+                    {"query": "hello", "category": ".py"},
+                    {"query": "hello", "category": "binary"},
+                    {"query": "hello", "category": []},
+                    {"query": "hello", "modified_after": -1},
+                    {"query": "hello", "modified_after": True},
+                    {"query": "hello", "modified_after": "not-a-date"},
+                    {"query": "hello", "modified_before": "1969-12-31"},
+                    {"query": "hello", "modified_after": "2026-12-09", "modified_before": "2026-12-01"},
+                    {"query": "hello", "modified_after": 200, "modified_before": 100},
                 ):
                     self.assertEqual(client.post("/search", json=body).status_code, 422, msg=body)
                 self.assertEqual(client.get("/search", params={"query": "  "}).status_code, 422)
                 self.assertEqual(client.get("/search", params={"query": "hello", "project": "0"}).status_code, 422)
                 self.assertEqual(client.get("/search", params={"query": "hello", "file_type": ".exe"}).status_code, 422)
+                self.assertEqual(client.get("/search", params={"query": "hello", "extension": ".exe"}).status_code, 422)
+                self.assertEqual(client.get("/search", params={"query": "hello", "category": "unknown"}).status_code, 422)
+                self.assertEqual(
+                    client.get("/search", params={"query": "hello", "modified_after": "bad-date"}).status_code,
+                    422,
+                )
             model.assert_not_called()
 
     def test_ineligible_nearest_hit_does_not_hide_a_valid_result(self):
@@ -385,3 +405,72 @@ class SearchTest(TestCase):
                     ).json()["results"]
                     self.assertEqual([(h["project"], h["directory_id"]) for h in personal_only],
                                      [("PersonalAPI", p2["directory_id"])])
+
+    def test_extension_category_and_modification_date_filters_with_chromadb(self):
+        from datetime import datetime, timezone
+
+        def ts(year: int, month: int, day: int, hour: int = 0) -> int:
+            epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            delta = datetime(year, month, day, hour, 0, 0, tzinfo=timezone.utc) - epoch
+            return (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data = base / "data"
+            proj = base / "ProjectX"
+            catalog = MetadataStore(data / "catalog.sqlite3")
+            run = catalog.start(proj, project="ProjectX")
+            entries = {
+                "old_py": (Path("src/old.py"), "source", ".py", ts(2026, 1, 10, 9), "legacy python token", _vec(0)),
+                "mid_md": (Path("docs/spec.md"), "text", ".md", ts(2026, 6, 15, 14), "architecture spec doc", _vec(0, 1, 0.2)),
+                "new_py": (Path("src/new.py"), "source", ".py", ts(2026, 12, 5, 16), "modern python token", _vec(0, 2, 0.3)),
+            }
+            ids: dict[str, str] = {}
+            with closing(TextChunkStore(data / "chroma")) as store:
+                for key, (rel, kind, ext, mtime, text, vec) in entries.items():
+                    scanned = ScannedFile(proj / rel, rel, kind, ext, len(text), mtime)
+                    file_id, _ = catalog.observe(run, scanned, f"hash-{key}")
+                    with catalog.write(run) as db:
+                        db.execute("UPDATE files SET status='indexed' WHERE id=?", (file_id,))
+                    store.upsert([EmbeddedChunk(TextChunk(file_id, scanned, 1, 0, len(text), text, "utf-8", "ok"), vec)])
+                    ids[key] = file_id
+            catalog.finish(run)
+
+            with patch("backend.app.main.TextEmbedder") as model:
+                model.return_value.embed_query.return_value = _vec(0)
+                with TestClient(create_app(data)) as client:
+                    # Extension filter and category filter.
+                    py_only = client.post("/search", json={"query": "token", "extension": "py"}).json()["results"]
+                    self.assertEqual({r["file_id"] for r in py_only}, {ids["old_py"], ids["new_py"]})
+
+                    text_only = client.get("/search", params={"query": "spec", "category": "text"}).json()["results"]
+                    self.assertEqual([r["file_id"] for r in text_only], [ids["mid_md"]])
+
+                    # Date-only modified_before includes files modified later that same UTC day.
+                    mid_range = client.post(
+                        "/search",
+                        json={"query": "spec", "modified_after": "2026-06-01", "modified_before": "2026-06-15"},
+                    ).json()["results"]
+                    self.assertEqual([r["file_id"] for r in mid_range], [ids["mid_md"]])
+
+                    # Exact nanosecond / ISO datetime filters combined with all metadata filters.
+                    combined = client.get(
+                        "/search/files",
+                        params={
+                            "query": "python",
+                            "project": "ProjectX",
+                            "directory": "src",
+                            "category": "source",
+                            "extension": ".py",
+                            "modified_after": "2026-12-05T10:00:00Z",
+                            "modified_before": str(ts(2026, 12, 6)),
+                        },
+                    ).json()["results"]
+                    self.assertEqual([r["file_id"] for r in combined], [ids["new_py"]])
+
+                    # Incompatible intersection (source category + .md extension) returns empty.
+                    none_matched = client.post(
+                        "/search",
+                        json={"query": "spec", "category": "source", "extension": ".md"},
+                    ).json()["results"]
+                    self.assertEqual(none_matched, [])

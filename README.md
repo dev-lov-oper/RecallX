@@ -43,9 +43,11 @@ file and directory IDs, file kind and extension, modification time in nanosecond
 chunk number, and the full chunk's character offsets. Multiple chunks can match from one file. `limit` defaults to 5
 (1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
 `limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
-(directory ID, project folder name, or root path), `file_type` (`text`, `source`,
-or supported extension such as `.py`), and `directory` (relative subfolder or absolute path); omitting filters searches across all indexed
-projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
+(directory ID, project name, or root path), `directory` (relative subfolder or
+absolute path), `category` (`text` or `source`), `extension` (e.g., `.py` or
+`md`), `file_type` (combined kind/extension), and `modified_after` /
+`modified_before` (ISO-8601 date/datetime strings or nanosecond timestamps);
+omitting filters searches across all indexed projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
 group matching chunks per file, and rank files using configurable scoring
 (`ranking_strategy`: `boosted_max`, `max`, or `average`; `min_score`; and
 `max_chunks_per_file`). `GET /projects` lists indexed projects and file counts, and

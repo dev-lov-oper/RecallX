@@ -1,11 +1,13 @@
 """Rank persisted chunks with the same local encoder used during indexing."""
 
 import os
+import re
 from collections.abc import Callable
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator, model_validator
 
 from .embeddings import TextEmbedder
 from .metadata import MetadataStore
@@ -16,6 +18,8 @@ from .vector_store import TextChunkStore
 
 SUPPORTED_KINDS = ("text", "source")
 SUPPORTED_EXTENSIONS = TEXT | SOURCE
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _ensure_items(value, label: str) -> list:
@@ -101,7 +105,88 @@ def _normalize_directories(value) -> list[Path | tuple[str, ...]] | None:
     return normalized
 
 
-def _build_chroma_where(file_ids: list[str] | None, file_types: list[str] | None) -> dict | None:
+def _normalize_extensions(value) -> list[str] | None:
+    if value is None:
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in _ensure_items(value, "extension"):
+        if not isinstance(item, str):
+            raise ValueError("extension must be a string or list of strings")
+        text = item.strip().casefold()
+        if not text or "\x00" in text or "/" in text or "\\" in text or any(c.isspace() for c in text):
+            raise ValueError("extension must be a valid file extension")
+        ext = text if text.startswith(".") else f".{text}"
+        if ext not in SUPPORTED_EXTENSIONS:
+            raise ValueError(f"unsupported extension: {item!r}")
+        if ext not in seen:
+            seen.add(ext)
+            normalized.append(ext)
+    return normalized
+
+
+def _normalize_categories(value) -> list[str] | None:
+    if value is None:
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in _ensure_items(value, "category"):
+        if not isinstance(item, str):
+            raise ValueError("category must be a string or list of strings")
+        text = item.strip().casefold()
+        if text not in SUPPORTED_KINDS:
+            raise ValueError(f"unsupported category: {item!r} (expected 'text' or 'source')")
+        if text not in seen:
+            seen.add(text)
+            normalized.append(text)
+    return normalized
+
+
+def _parse_modified_timestamp(value, *, end_of_day: bool, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is int:
+        if value < 0:
+            raise ValueError(f"{label} timestamp must be non-negative")
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be an ISO-8601 date/datetime string or nanosecond integer")
+    text = value.strip()
+    if not text or "\x00" in text:
+        raise ValueError(f"{label} must not be empty")
+    if _DATE_ONLY_RE.match(text):
+        parsed_date = date.fromisoformat(text)
+        dt = datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day,
+            23 if end_of_day else 0, 59 if end_of_day else 0, 59 if end_of_day else 0,
+            tzinfo=timezone.utc,
+        )
+        delta = dt - _EPOCH
+        ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+        if end_of_day:
+            ns += 999_999_999
+    else:
+        iso = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        delta = dt - _EPOCH
+        ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    if ns < 0:
+        raise ValueError(f"{label} must not be before 1970-01-01T00:00:00Z")
+    return ns
+
+
+def _build_chroma_where(
+    file_ids: list[str] | None,
+    file_types: list[str] | None,
+    extensions: list[str] | None = None,
+    categories: list[str] | None = None,
+    modified_after_ns: int | None = None,
+    modified_before_ns: int | None = None,
+) -> dict | None:
     clauses: list[dict] = []
     if file_ids is not None:
         clauses.append({"file_id": file_ids[0]} if len(file_ids) == 1 else {"file_id": {"$in": file_ids}})
@@ -114,6 +199,14 @@ def _build_chroma_where(file_ids: list[str] | None, file_types: list[str] | None
         if exts:
             type_clauses.append({"extension": exts[0]} if len(exts) == 1 else {"extension": {"$in": exts}})
         clauses.append(type_clauses[0] if len(type_clauses) == 1 else {"$or": type_clauses})
+    if extensions:
+        clauses.append({"extension": extensions[0]} if len(extensions) == 1 else {"extension": {"$in": extensions}})
+    if categories:
+        clauses.append({"kind": categories[0]} if len(categories) == 1 else {"kind": {"$in": categories}})
+    if modified_after_ns is not None:
+        clauses.append({"modified_ns": {"$gte": modified_after_ns}})
+    if modified_before_ns is not None:
+        clauses.append({"modified_ns": {"$lte": modified_before_ns}})
     if not clauses:
         return None
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
@@ -125,7 +218,11 @@ class SearchRequest(BaseModel):
     offset: int = Field(default=0, ge=0, le=100_000, strict=True)
     project: StrictInt | StrictStr | list[StrictInt | StrictStr] | None = None
     file_type: StrictStr | list[StrictStr] | None = None
+    extension: StrictStr | list[StrictStr] | None = None
+    category: StrictStr | list[StrictStr] | None = None
     directory: StrictStr | list[StrictStr] | None = None
+    modified_after: StrictInt | StrictStr | None = None
+    modified_before: StrictInt | StrictStr | None = None
     group_by_file: bool = Field(default=False, strict=True)
     max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
     min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
@@ -151,11 +248,43 @@ class SearchRequest(BaseModel):
         _normalize_file_types(value)
         return value
 
+    @field_validator("extension", mode="before")
+    @classmethod
+    def _validate_extension(cls, value):
+        _normalize_extensions(value)
+        return value
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, value):
+        _normalize_categories(value)
+        return value
+
     @field_validator("directory", mode="before")
     @classmethod
     def _validate_directory(cls, value):
         _normalize_directories(value)
         return value
+
+    @field_validator("modified_after", mode="before")
+    @classmethod
+    def _validate_modified_after(cls, value):
+        _parse_modified_timestamp(value, end_of_day=False, label="modified_after")
+        return value
+
+    @field_validator("modified_before", mode="before")
+    @classmethod
+    def _validate_modified_before(cls, value):
+        _parse_modified_timestamp(value, end_of_day=True, label="modified_before")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_modified_range(self):
+        after_ns = _parse_modified_timestamp(self.modified_after, end_of_day=False, label="modified_after")
+        before_ns = _parse_modified_timestamp(self.modified_before, end_of_day=True, label="modified_before")
+        if after_ns is not None and before_ns is not None and after_ns > before_ns:
+            raise ValueError("modified_after must not be later than modified_before")
+        return self
 
 
 class HighlightSpan(BaseModel):
@@ -299,12 +428,18 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
     projects = _normalize_projects(request.project)
     directories = _normalize_directories(request.directory)
     file_types = _normalize_file_types(request.file_type)
+    extensions = _normalize_extensions(request.extension)
+    categories = _normalize_categories(request.category)
+    modified_after_ns = _parse_modified_timestamp(request.modified_after, end_of_day=False, label="modified_after")
+    modified_before_ns = _parse_modified_timestamp(request.modified_before, end_of_day=True, label="modified_before")
     file_ids = None
     if projects is not None or directories is not None:
         file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
         if not file_ids:
             return []
-    where = _build_chroma_where(file_ids, file_types)
+    where = _build_chroma_where(
+        file_ids, file_types, extensions, categories, modified_after_ns, modified_before_ns
+    )
     vector = get_encoder().embed_query(request.query)
     needed = request.offset + request.limit + 1
     need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
