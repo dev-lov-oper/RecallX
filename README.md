@@ -21,3 +21,25 @@ query_vector = embedder.embed_query("Where is password recovery documented?")
 Each vector has 384 dimensions and unit length. The model truncates individual
 inputs beyond 256 word pieces, so a character-based chunk can exceed its input
 window, especially for source code. [MiniLM model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+
+## Persistent text chunks
+
+Open the same index directory on each run to reuse the local ChromaDB collection
+`text_chunks`. Supply the chunks and vectors from the embedding pipeline. Each
+file needs a stable ID that is unique across projects in this index.
+
+```python
+from backend.app.vector_store import TextChunkStore
+
+store = TextChunkStore("data/chroma")
+store.upsert(embedder.embed_chunks(chunks))
+hit_list = store.search(embedder.embed_query("Where is password recovery documented?"))
+for hit in hit_list:
+    print(hit.chunk.file.path, hit.chunk.text, hit.distance)
+```
+
+`get(file_id, chunk_number)` returns the stored chunk and vector, or `None`.
+Writing the same file ID and chunk number updates that record. Use
+`delete(file_id, chunk_number)` to remove one chunk or `delete_file(file_id)`
+to remove all chunks for a file. Upsert accepts partial batches, so an indexing
+caller must explicitly remove obsolete chunk numbers when a file shrinks.
