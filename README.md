@@ -26,19 +26,25 @@ $env:RECALLX_DATA_DIR = ".\data"
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
-In another terminal, send a natural-language query to `POST /search`.
+In another terminal, send a natural-language query to `POST /search` or `GET /search`.
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search -ContentType application/json -Body '{"query":"How do I recover my account?","limit":5}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search -ContentType application/json -Body '{"query":"How do I recover my account?","limit":5,"offset":0}'
 ```
 
 The `results` array contains one entry per matching chunk, ordered by descending
 cosine similarity. Each entry includes the absolute and relative file paths, a
 snippet of up to 320 characters, the score, file and directory IDs, file kind and
 extension, modification time in nanoseconds, chunk number, and the full chunk's
-character offsets. Multiple chunks can match from one file. The default limit
-is 5 and the allowed range is 1–100. An empty index returns an empty array.
-Search uses the cached indexing model and checks file eligibility in SQLite.
+character offsets. Multiple chunks can match from one file. `limit` defaults to 5
+(1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
+`limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
+(directory ID, project folder name, or root path), `file_type` (`text`, `source`,
+or supported extension such as `.py`), and `directory` (relative subfolder or
+absolute path); omitting filters searches across all indexed projects. `GET /projects`
+lists indexed projects and file counts, and `GET /health` reports service readiness.
+An empty index returns an empty array. Search uses the cached indexing model and
+checks file eligibility in SQLite.
 
 ## Text embeddings
 

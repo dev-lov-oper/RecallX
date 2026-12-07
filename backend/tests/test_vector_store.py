@@ -56,5 +56,9 @@ class VectorStoreTest(TestCase):
         store.delete_file(7)
         self.assertIsNone(store.get(7, 2))
         self.assertEqual(store.get("7", 1), _sample("7", 1, "other", 2))
+        self.assertEqual([hit.chunk.file_id for hit in store.search(expected.vector, where={"file_id": "7"})],
+                         ["7"])
+        with self.assertRaises(ValueError):
+            store.search(expected.vector, where={})
         store.delete_file("7")
         self.assertEqual(store.search(expected.vector), [])

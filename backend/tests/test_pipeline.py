@@ -55,3 +55,14 @@ class PipelineTest(TestCase):
             self.assertEqual(first["snippet"], text[first["start_char"]:first["end_char"]][:320])
             scores = [r["score"] for r in results]
             self.assertEqual(scores, sorted(scores, reverse=True))
+            projects = client.get("/projects").json()["projects"]
+            self.assertEqual(len(projects), 1)
+            self.assertEqual(projects[0]["indexed_files"], 2)
+            filtered = client.get(
+                "/search",
+                params={"query": "square number", "file_type": ".py", "directory": "src", "limit": 1},
+            )
+            self.assertEqual(filtered.status_code, 200)
+            payload = filtered.json()
+            self.assertFalse(payload["has_more"])
+            self.assertEqual(Path(payload["results"][0]["relative_path"]), Path("src/math.py"))
