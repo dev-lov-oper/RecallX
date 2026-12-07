@@ -86,6 +86,12 @@ class SearchTest(TestCase):
                     {"query": "hello", "directory": "."},
                     {"query": "hello", "directory": "../secret"},
                     {"query": "hello", "directory": []},
+                    {"query": "hello", "group_by_file": "yes"},
+                    {"query": "hello", "max_chunks_per_file": 0},
+                    {"query": "hello", "max_chunks_per_file": True},
+                    {"query": "hello", "min_score": True},
+                    {"query": "hello", "min_score": 1.5},
+                    {"query": "hello", "ranking_strategy": "invalid"},
                 ):
                     self.assertEqual(client.post("/search", json=body).status_code, 422, msg=body)
                 self.assertEqual(client.get("/search", params={"query": "  "}).status_code, 422)
@@ -186,3 +192,75 @@ class SearchTest(TestCase):
             with TestClient(create_app(data)) as client:
                 with patch.object(MetadataStore, "project_summaries", side_effect=sqlite3.OperationalError("locked")):
                     self.assertEqual(client.get("/projects").status_code, 503)
+
+    def test_file_grouped_search_deduplication_and_prioritization(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data = base / "data"
+            proj = (base / "Repo").resolve()
+            catalog = MetadataStore(data / "catalog.sqlite3")
+            run = catalog.start(proj)
+
+            def add_chunks(rel: Path, mtime: int, entries: list[tuple[int, str, list[float]]]):
+                scanned = ScannedFile(proj / rel, rel, "source", ".py", 100, mtime)
+                file_id, _ = catalog.observe(run, scanned, f"hash-{rel.name}")
+                with catalog.write(run) as db:
+                    db.execute("UPDATE files SET status='indexed' WHERE id=?", (file_id,))
+                with closing(TextChunkStore(data / "chroma")) as store:
+                    store.upsert([
+                        EmbeddedChunk(TextChunk(file_id, scanned, num, num * 10, num * 10 + len(txt), txt, "utf-8", "ok"), vec)
+                        for num, txt, vec in entries
+                    ])
+                return file_id
+
+            # isolated.py has one top score (~0.82), rich.py has multiple high-scoring chunks (~0.80, ~0.79, ~0.78)
+            # plus a duplicate snippet chunk.
+            isolated_id = add_chunks(Path("isolated.py"), 10, [
+                (1, "isolated best match", _vec(0, 1, 0.65)),
+            ])
+            rich_id = add_chunks(Path("rich.py"), 20, [
+                (1, "rich first match", _vec(0, 2, 0.72)),
+                (2, "rich second match", _vec(0, 3, 0.74)),
+                (3, "rich third match", _vec(0, 4, 0.76)),
+                (4, "rich first match", _vec(0, 5, 0.78)),  # duplicate snippet inside rich.py
+            ])
+            weak_id = add_chunks(Path("weak.py"), 30, [
+                (1, "weak match", _vec(1)),  # orthogonal -> score 0.0
+            ])
+            catalog.finish(run)
+
+            with patch("backend.app.main.TextEmbedder") as model:
+                model.return_value.embed_query.return_value = _vec(0)
+                with TestClient(create_app(data)) as client:
+                    # Default boosted_max prioritizes rich.py over isolated.py and removes duplicate snippet.
+                    grouped = client.post("/search/files", json={"query": "match", "limit": 1, "min_score": 0.5}).json()
+                    self.assertTrue(grouped["has_more"])
+                    self.assertEqual(grouped["results"][0]["file_id"], rich_id)
+                    self.assertEqual(grouped["results"][0]["matched_chunks"], 3)
+                    self.assertEqual(len(grouped["results"][0]["chunks"]), 3)
+
+                    # Pagination returns isolated.py on page 2, excluding weak.py via min_score.
+                    page2 = client.get(
+                        "/search/files",
+                        params={"query": "match", "limit": 1, "offset": 1, "min_score": 0.5},
+                    ).json()
+                    self.assertFalse(page2["has_more"])
+                    self.assertEqual(page2["results"][0]["file_id"], isolated_id)
+
+                    # Strategy="max" prioritizes isolated.py's single higher peak chunk and caps chunks per file.
+                    max_ranked = client.post(
+                        "/search/files",
+                        json={"query": "match", "ranking_strategy": "max", "max_chunks_per_file": 1},
+                    ).json()
+                    self.assertEqual([r["file_id"] for r in max_ranked["results"]], [isolated_id, rich_id, weak_id])
+                    self.assertTrue(all(r["matched_chunks"] == 1 for r in max_ranked["results"]))
+
+                    # Chunk search with group_by_file=True keeps chunks grouped by prioritized file.
+                    chunk_grouped = client.post(
+                        "/search",
+                        json={"query": "match", "group_by_file": True, "min_score": 0.5, "limit": 10},
+                    ).json()["results"]
+                    self.assertEqual(
+                        [r["file_id"] for r in chunk_grouped],
+                        [rich_id, rich_id, rich_id, isolated_id],
+                    )

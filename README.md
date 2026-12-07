@@ -40,11 +40,13 @@ character offsets. Multiple chunks can match from one file. `limit` defaults to 
 (1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
 `limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
 (directory ID, project folder name, or root path), `file_type` (`text`, `source`,
-or supported extension such as `.py`), and `directory` (relative subfolder or
-absolute path); omitting filters searches across all indexed projects. `GET /projects`
-lists indexed projects and file counts, and `GET /health` reports service readiness.
-An empty index returns an empty array. Search uses the cached indexing model and
-checks file eligibility in SQLite.
+or supported extension such as `.py`), and `directory` (relative subfolder or absolute path); omitting filters searches across all indexed
+projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
+group matching chunks per file, and rank files using configurable scoring
+(`ranking_strategy`: `boosted_max`, `max`, or `average`; `min_score`; and
+`max_chunks_per_file`). `GET /projects` lists indexed projects and file counts, and
+`GET /health` reports service readiness. An empty index returns an empty array.
+Search uses the cached indexing model and checks file eligibility in SQLite.
 
 ## Text embeddings
 
