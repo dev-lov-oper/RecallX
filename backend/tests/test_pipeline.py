@@ -66,3 +66,8 @@ class PipelineTest(TestCase):
             payload = filtered.json()
             self.assertFalse(payload["has_more"])
             self.assertEqual(Path(payload["results"][0]["relative_path"]), Path("src/math.py"))
+            grouped = client.post("/search/files", json={"query": "I forgot my login credentials", "limit": 5})
+            self.assertEqual(grouped.status_code, 200)
+            file_results = grouped.json()["results"]
+            self.assertEqual(file_results[0]["file_id"], note_id)
+            self.assertEqual(file_results[0]["matched_chunks"], 2)

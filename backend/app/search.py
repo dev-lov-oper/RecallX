@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, 
 
 from .embeddings import TextEmbedder
 from .metadata import MetadataStore
+from .ranking import RankingConfig, RankingStrategy, group_by_file, rank_chunks
 from .scanner import SOURCE, TEXT
 from .vector_store import TextChunkStore
 
@@ -124,6 +125,17 @@ class SearchRequest(BaseModel):
     project: StrictInt | StrictStr | list[StrictInt | StrictStr] | None = None
     file_type: StrictStr | list[StrictStr] | None = None
     directory: StrictStr | list[StrictStr] | None = None
+    group_by_file: bool = Field(default=False, strict=True)
+    max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
+    min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    ranking_strategy: RankingStrategy | None = None
+
+    @field_validator("min_score", mode="before")
+    @classmethod
+    def _validate_min_score(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("min_score must be a number, not a boolean")
+        return value
 
     @field_validator("project", mode="before")
     @classmethod
@@ -170,6 +182,34 @@ class PaginatedSearchResponse(BaseModel):
     has_more: bool
 
 
+class FileChunkMatch(BaseModel):
+    chunk_number: int
+    start_char: int
+    end_char: int
+    snippet: str
+    score: float
+
+
+class FileSearchResult(BaseModel):
+    file_id: str
+    directory_id: int
+    path: str
+    relative_path: str
+    kind: str
+    extension: str
+    modified_ns: int
+    score: float
+    matched_chunks: int
+    chunks: list[FileChunkMatch]
+
+
+class FileSearchResponse(BaseModel):
+    results: list[FileSearchResult]
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class ProjectInfo(BaseModel):
     directory_id: int
     name: str
@@ -188,11 +228,44 @@ class HealthResponse(BaseModel):
     indexed_chunks: int
 
 
-def _execute_search(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
-                    catalog: MetadataStore, vectors: TextChunkStore) -> PaginatedSearchResponse:
+def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
+                            ranking: RankingConfig | None = None) -> RankingConfig:
+    if ranking is not None:
+        return ranking
+    strategy = request.ranking_strategy or ("boosted_max" if (for_files or request.group_by_file) else "max")
+    return RankingConfig(
+        strategy=strategy,
+        min_score=request.min_score,
+        max_chunks_per_file=request.max_chunks_per_file,
+    )
+
+
+def _hit_to_result(hit, row) -> SearchResult:
+    chunk = hit.chunk
+    return SearchResult(
+        file_id=row["id"], directory_id=row["directory_id"],
+        path=str(Path(row["root_path"]) / row["relative_path"]),
+        relative_path=row["relative_path"], kind=chunk.file.kind,
+        extension=chunk.file.extension, modified_ns=row["modified_ns"],
+        chunk_number=chunk.chunk_number, start_char=chunk.start_char,
+        end_char=chunk.end_char, snippet=chunk.text[:320],
+        score=1.0 - hit.distance,
+    )
+
+
+def _below_min_score(hits: list, min_score: float | None) -> bool:
+    if min_score is None or not hits:
+        return False
+    sorted_by_distance = all(hits[i].distance <= hits[i + 1].distance for i in range(len(hits) - 1))
+    return sorted_by_distance and (1.0 - hits[-1].distance) < min_score
+
+
+def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
+                            catalog: MetadataStore, vectors: TextChunkStore, *,
+                            config: RankingConfig, for_files: bool) -> list:
     count = vectors.count()
     if not count:
-        return PaginatedSearchResponse(results=[], limit=request.limit, offset=request.offset, has_more=False)
+        return []
     projects = _normalize_projects(request.project)
     directories = _normalize_directories(request.directory)
     file_types = _normalize_file_types(request.file_type)
@@ -200,54 +273,93 @@ def _execute_search(request: SearchRequest, get_encoder: Callable[[], TextEmbedd
     if projects is not None or directories is not None:
         file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
         if not file_ids:
-            return PaginatedSearchResponse(results=[], limit=request.limit, offset=request.offset, has_more=False)
+            return []
     where = _build_chroma_where(file_ids, file_types)
     vector = get_encoder().embed_query(request.query)
     needed = request.offset + request.limit + 1
-    candidates = min(needed, count)
+    need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
+    initial = max(needed * 4, 20) if need_file_pool else needed
+    candidates = min(initial, count)
     while True:
         hits = vectors.search(vector, limit=candidates) if where is None else vectors.search(
             vector, limit=candidates, where=where
         )
         files = catalog.indexed_files(hit.chunk.file_id for hit in hits) if hits else {}
-        results = []
-        for hit in hits:
-            chunk = hit.chunk
-            row = files.get(chunk.file_id)
-            if row is None or chunk.file.modified_ns != row["modified_ns"]:
-                continue
-            results.append(SearchResult(
-                file_id=row["id"], directory_id=row["directory_id"],
-                path=str(Path(row["root_path"]) / row["relative_path"]),
-                relative_path=row["relative_path"], kind=chunk.file.kind,
-                extension=chunk.file.extension, modified_ns=row["modified_ns"],
-                chunk_number=chunk.chunk_number, start_char=chunk.start_char,
-                end_char=chunk.end_char, snippet=chunk.text[:320],
-                score=1.0 - hit.distance,
-            ))
-            if len(results) == needed:
-                return PaginatedSearchResponse(
-                    results=results[request.offset:request.offset + request.limit],
-                    limit=request.limit,
-                    offset=request.offset,
-                    has_more=True,
-                )
-        if candidates >= count or len(hits) < candidates:
-            return PaginatedSearchResponse(
-                results=results[request.offset:request.offset + request.limit],
-                limit=request.limit,
-                offset=request.offset,
-                has_more=False,
-            )
-        # Stale or unmanaged vectors can occupy the first nearest-neighbor slots.
+        raw_results = [
+            _hit_to_result(hit, row)
+            for hit in hits
+            if (row := files.get(hit.chunk.file_id)) is not None
+            and hit.chunk.file.modified_ns == row["modified_ns"]
+        ]
+        if for_files:
+            ranked = group_by_file(raw_results, config)
+        else:
+            ranked = rank_chunks(raw_results, config, group_files=request.group_by_file)
+        enough = (
+            len(ranked) >= needed
+            and not (need_file_pool and config.strategy != "max" and candidates < count and len(hits) == candidates)
+        )
+        if enough or candidates >= count or len(hits) < candidates or _below_min_score(hits, config.min_score):
+            return ranked
+        # Stale, duplicate, or same-file chunks can occupy the nearest-neighbor slots.
         candidates = min(2 * candidates, count)
 
 
+def _paginate(items: list, request: SearchRequest) -> tuple[list, bool]:
+    end = request.offset + request.limit
+    return items[request.offset:end], len(items) > end
+
+
+def _to_file_result(group) -> FileSearchResult:
+    head = group.chunks[0]
+    return FileSearchResult(
+        file_id=head.file_id,
+        directory_id=head.directory_id,
+        path=head.path,
+        relative_path=head.relative_path,
+        kind=head.kind,
+        extension=head.extension,
+        modified_ns=head.modified_ns,
+        score=group.score,
+        matched_chunks=len(group.chunks),
+        chunks=[
+            FileChunkMatch(
+                chunk_number=chunk.chunk_number,
+                start_char=chunk.start_char,
+                end_char=chunk.end_char,
+                snippet=chunk.snippet,
+                score=chunk.score,
+            )
+            for chunk in group.chunks
+        ],
+    )
+
+
 def search(request: SearchRequest, get_encoder: Callable[[], TextEmbedder], catalog: MetadataStore,
-           vectors: TextChunkStore) -> SearchResponse:
-    return SearchResponse(results=_execute_search(request, get_encoder, catalog, vectors).results)
+           vectors: TextChunkStore, *, ranking: RankingConfig | None = None) -> SearchResponse:
+    return SearchResponse(results=search_paginated(
+        request, get_encoder, catalog, vectors, ranking=ranking
+    ).results)
 
 
 def search_paginated(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
-                     catalog: MetadataStore, vectors: TextChunkStore) -> PaginatedSearchResponse:
-    return _execute_search(request, get_encoder, catalog, vectors)
+                     catalog: MetadataStore, vectors: TextChunkStore, *,
+                     ranking: RankingConfig | None = None) -> PaginatedSearchResponse:
+    config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
+    ranked = _collect_ranked_results(request, get_encoder, catalog, vectors, config=config, for_files=False)
+    page, has_more = _paginate(ranked, request)
+    return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def search_files(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
+                 catalog: MetadataStore, vectors: TextChunkStore, *,
+                 ranking: RankingConfig | None = None) -> FileSearchResponse:
+    config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
+    groups = _collect_ranked_results(request, get_encoder, catalog, vectors, config=config, for_files=True)
+    page, has_more = _paginate(groups, request)
+    return FileSearchResponse(
+        results=[_to_file_result(group) for group in page],
+        limit=request.limit,
+        offset=request.offset,
+        has_more=has_more,
+    )
