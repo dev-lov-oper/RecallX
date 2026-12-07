@@ -1,173 +1,137 @@
 # RecallX
-A local-first AI-powered search engine that helps you find information across your computer's files using natural language. Search inside documents, codebases, images, screenshots, and scanned PDFs using semantic search, OCR, and visual embeddings.
 
-## Run the indexing pipeline
+A local-first AI search engine for searching across your computer's documents and codebases using natural-language queries, exact keyword search, and hybrid ranking.
 
-From the project root, use the backend virtual environment to index a selected directory.
-This example uses PowerShell.
+---
+
+## Quick Start
+
+### 1. Install dependencies
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --project "MyNotes" --data-dir ".\data"
+python -m pip install -r requirements.txt
 ```
 
-Pass multiple directories to index several projects in one run, or call `POST /projects/index`
-with `{"path": "C:\\Projects\\MyNotes", "project": "MyNotes"}` via the API.
-Add `--offline` to use the cached embedding model. Reuse the same data directory
-for incremental indexing. Progress shows completed and total file operations,
-the current relative path, and its outcome. The total includes removal of stale
-files. A file error is recorded in SQLite and the run continues with the next file.
-The command exits with code 0 for success, 1 for indexing errors, and 130 for interruption.
+The first indexing or search run caches the CPU embedding model ([all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), 384 dimensions). Pass `--offline` (CLI) or ensure cached weights exist when running offline.
 
-## Search an index
+### 2. Index a directory
 
-Start the API from the project root. Set `RECALLX_DATA_DIR` to the same directory
-used with the indexer's `--data-dir`. Both default to `data`.
+```powershell
+python -m backend.index "C:\Projects\MyNotes" --project "MyNotes" --data-dir ".\data"
+```
+
+- Pass multiple directory paths to index several projects in one run.
+- Add `--offline` to use cached model weights only.
+- Re-run against the same `--data-dir` for incremental indexing (unchanged files skip re-embedding; modified/removed files update SQLite, ChromaDB, and SQLite FTS5).
+- Exit codes: `0` success, `1` indexing errors, `130` interrupted.
+
+### 3. Start the FastAPI server
+
+Set `RECALLX_DATA_DIR` to the same directory used with `--data-dir` (both default to `data`):
 
 ```powershell
 $env:RECALLX_DATA_DIR = ".\data"
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
-In another terminal, send a natural-language query to `POST /search` or `GET /search`.
+### 4. Run a search
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search -ContentType application/json -Body '{"query":"How do I recover my account?","limit":5,"offset":0}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search/hybrid `
+  -ContentType application/json `
+  -Body '{"query":"How do I recover my account?","limit":5}'
 ```
 
-The `results` array contains one entry per matching chunk, ordered by descending
-cosine similarity. Each entry includes the absolute and relative file paths, a
-contextual `snippet` (default 320 chars, configurable via `snippet_length`),
-`highlighted_snippet` with `<mark>` term highlights, `highlights` character spans,
-snippet character offsets (`snippet_start_char`, `snippet_end_char`), the score,
-file and directory IDs, file kind and extension, modification time in nanoseconds,
-chunk number, and the full chunk's character offsets. Multiple chunks can match from one file. `limit` defaults to 5
-(1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
-`limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
-(directory ID, project name, or root path), `directory` (relative subfolder or
-absolute path), `category` (`text` or `source`), `extension` (e.g., `.py` or
-`md`), `file_type` (combined kind/extension), and `modified_after` /
-`modified_before` (ISO-8601 date/datetime strings or nanosecond timestamps);
-omitting filters searches across all indexed projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
-group matching chunks per file, and rank files using configurable scoring
-(`ranking_strategy`: `boosted_max`, `max`, or `average`; `min_score`; and
-`max_chunks_per_file`). Use `POST /search/keyword`, `GET /search/keyword`,
-`POST /search/keyword/files`, or `GET /search/keyword/files` for exact SQLite FTS5
-keyword search across identifiers, function names, filenames, and technical terms
-without invoking vector search or embeddings. Use `POST /search/hybrid`,
-`GET /search/hybrid`, `POST /search/hybrid/files`, or `GET /search/hybrid/files`
-to combine semantic and keyword retrieval using `fusion_strategy` (`rrf` or
-`weighted_score`), `rrf_k`, `semantic_weight`, and `keyword_weight`. Completed
-searches are stored locally in SQLite: use `GET /history`, `POST /history/{id}/run`,
-`DELETE /history/{id}`, and `DELETE /history` to inspect, re-run, or clear recent
-history; `POST /queries`, `GET /queries`, `POST /queries/{id}/run`, and
-`DELETE /queries/{id}` to manage named reusable queries; and `GET /suggestions`
-for prefix-based query, filename, and identifier suggestions. Use
-`GET /files/{file_id}` and `GET /files/{file_id}/preview` to retrieve validated
-original file metadata, `file_uri`, line numbers, and bounded content previews
-for indexed files without exposing arbitrary filesystem access. `GET /projects` lists indexed projects and file counts, and `GET /health` reports
-service readiness. An empty index returns an empty array.
-Search uses the cached indexing model and checks file eligibility in SQLite.
+---
 
-## Text embeddings
+## API Endpoints
 
-Install the backend dependencies with `python -m pip install -r requirements.txt`.
-Create one `TextEmbedder` for the backend and reuse it for indexing and search.
-The first initialization downloads the pinned MiniLM weights. Once cached, use
-`TextEmbedder(local_files_only=True)` to initialize offline. Inference runs on the CPU.
+### Search
 
-```python
-from backend.app.embeddings import TextEmbedder
+| Endpoint | Methods | Description |
+| --- | --- | --- |
+| `/search` | `POST`, `GET` | Semantic vector search returning ranked chunks (`POST` returns `{results}`; `GET` adds `limit`, `offset`, `has_more`). |
+| `/search/files` | `POST`, `GET` | Semantic search deduplicated and grouped by file with file relevance scores. |
+| `/search/keyword` | `POST`, `GET` | Exact SQLite FTS5 keyword search (identifiers, function names, filenames, technical terms) without embeddings or ChromaDB. |
+| `/search/keyword/files` | `POST`, `GET` | Exact keyword search grouped by file. |
+| `/search/hybrid` | `POST`, `GET` | Combines semantic vector search and SQLite FTS5 keyword search via Reciprocal Rank Fusion (`rrf`) or `weighted_score`. |
+| `/search/hybrid/files` | `POST`, `GET` | Hybrid search grouped and ranked by file. |
 
-embedder = TextEmbedder(batch_size=32)
-for item in embedder.embed_chunks(chunks):  # chunks is the iterator from chunk_text()
-    print(item.chunk.file_id, item.chunk.chunk_number, len(item.vector))
+**Common request options** (`POST` JSON or `GET` query params):
 
-query_vector = embedder.embed_query("Where is password recovery documented?")
-```
+- **Pagination & snippets**: `limit` (`1–100`, default `5`), `offset` (`0–100000`, default `0`), `snippet_length` (`40–1000`, default `320`).
+- **Filters**: `project` (directory ID, project name, or root path), `directory` (relative subfolder or absolute path), `category` (`text` or `source`), `extension` (e.g. `.py` or `md`), `file_type` (combined kind/extension), `modified_after`, `modified_before` (ISO-8601 date/datetime or nanosecond timestamp). Omitting filters searches all indexed projects.
+- **Ranking & fusion**: `group_by_file` (`bool`), `max_chunks_per_file` (`1–100`), `min_score` (`-1.0` to `1.0`), `ranking_strategy` (`max`, `boosted_max`, `average`), `fusion_strategy` (`rrf`, `weighted_score`), `rrf_k` (`1–1000`, default `60`), `semantic_weight`, `keyword_weight`.
 
-Each vector has 384 dimensions and unit length. The model truncates individual
-inputs beyond 256 word pieces, so a character-based chunk can exceed its input
-window, especially for source code. [MiniLM model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+Each match returns source metadata (`file_id`, `directory_id`, `project`, `path`, `relative_path`, `kind`, `extension`, `modified_ns`, `chunk_number`, `start_char`, `end_char`), contextual snippet fields (`snippet`, `highlighted_snippet` with `<mark>` tags, `highlights` character spans, `snippet_start_char`, `snippet_end_char`), and `score`.
 
-## Persistent text chunks
+### Projects & Indexing
 
-Open the same index directory on each run to reuse the local ChromaDB collection
-`text_chunks`. Supply the chunks and vectors from the embedding pipeline. Each
-file needs a stable ID that is unique across projects in this index.
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/projects` | `GET` | List indexed projects, statuses, and indexed file counts. |
+| `/projects/{directory_id}` | `GET` | Get details for one indexed project. |
+| `/projects/index` | `POST` | Index or refresh a directory (`{"path": "...", "project": "..."}`). |
+| `/health` | `GET` | Service readiness and indexed chunk count. |
 
-```python
-from backend.app.vector_store import TextChunkStore
+### History, Reusable Queries & Suggestions
 
-store = TextChunkStore("data/chroma")
-store.upsert(embedder.embed_chunks(chunks))
-hit_list = store.search(embedder.embed_query("Where is password recovery documented?"))
-for hit in hit_list:
-    print(hit.chunk.file.path, hit.chunk.text, hit.distance)
-```
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/history` | `GET`, `DELETE` | List recent searches (`limit`, `mode`) or clear all search history. |
+| `/history/{history_id}/run` | `POST` | Re-run a recent search (with optional `limit`/`offset` overrides). |
+| `/history/{history_id}` | `DELETE` | Remove one history entry. |
+| `/queries` | `GET`, `POST` | List or save named reusable queries (`name`, `mode`, `grouped`, `request`). |
+| `/queries/{query_id}` | `GET`, `DELETE` | Fetch or delete a saved query. |
+| `/queries/{query_id}/run` | `POST` | Execute a saved reusable query. |
+| `/suggestions` | `GET` | Prefix-based suggestions from history, saved queries, filenames, and FTS5 symbols (`q`, `limit`, optional `project`). |
 
-`get(file_id, chunk_number)` returns the stored chunk and vector, or `None`.
-Writing the same file ID and chunk number updates that record. Use
-`delete(file_id, chunk_number)` to remove one chunk or `delete_file(file_id)`
-to remove all chunks for a file. Upsert accepts partial batches, so an indexing
-caller must explicitly remove obsolete chunk numbers when a file shrinks.
+### File Navigation
 
-## SQLite indexing catalog
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/files/{file_id}` | `GET` | Validated metadata, `path`, and `file_uri` for an indexed file (never exposes arbitrary paths). |
+| `/files/{file_id}/preview` | `GET` | Bounded content preview with 1-based line numbers and optional `chunk_number`, `start_char`/`end_char`, or `query` highlighting. |
 
-`index_directory` refreshes one explicitly selected directory. Open the same catalog
-and Chroma directory together on subsequent runs.
+---
 
-```python
-from backend.app.embeddings import TextEmbedder
-from backend.app.indexing import index_directory
-from backend.app.metadata import MetadataStore
-from backend.app.vector_store import TextChunkStore
+## Architecture Overview
 
-catalog = MetadataStore("data/catalog.sqlite3")
-vectors = TextChunkStore("data/chroma")
-try:
-    directory_id = index_directory(selected_absolute_path, catalog, TextEmbedder(), vectors)
-    for file in catalog.files(directory_id):
-        print(file["relative_path"], file["status"], file["error"])
-finally:
-    vectors.close()
-```
+- **Scanner & Extractors** ([scanner.py](backend/app/scanner.py), [extractors.py](backend/app/extractors.py)): Safely traverses explicitly selected directories, skips hidden/excluded/private files and symlink redirects, and decodes text/source files.
+- **Chunking & Embeddings** ([chunking.py](backend/app/chunking.py), [embeddings.py](backend/app/embeddings.py)): Splits text into overlapping character windows and embeds chunks/queries on CPU with pinned `all-MiniLM-L6-v2` weights.
+- **Separated Storage** ([metadata.py](backend/app/metadata.py), [vector_store.py](backend/app/vector_store.py), [keyword_store.py](backend/app/keyword_store.py)):
+  - **SQLite** owns project/file catalog state, SHA-256 hashes, FTS5 keyword search (`chunk_fts`), search history, and saved queries.
+  - **ChromaDB** owns persistent 384-d cosine vector embeddings (`text_chunks`).
 
-SQLite owns file IDs, paths, byte sizes, nanosecond modification times, SHA-256
-hashes, indexing status and errors. Chroma holds vectors and chunk snapshots.
-Use `catalog.get_file(hit.chunk.file_id)` to check a hit's current file state.
-The catalog assigns new IDs to files on first discovery. Existing vectors written
-directly through the low-level store keep their original IDs and remain unmanaged.
+---
 
-Rescans hash the exact source bytes used for extraction. Unchanged indexed files
-skip embedding. Changed files replace their chunks under the same ID. A complete
-scan removes vectors for files no longer discovered and retains their catalog rows.
-Failed and interrupted writes are retried on the next scan. A directory-level
-discovery error is recorded and raised before any missing-file reconciliation.
+## Search Evaluation & Tests
 
-## Search Evaluation
-
-Run the 40-query multi-project evaluation suite (`semantic`, `keyword`, `code`, and
-`filtered` queries across three indexed projects) with cached MiniLM weights:
+Run the 40-query multi-project evaluation benchmark (requires cached MiniLM weights):
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.evaluate
+python -m backend.evaluate
 ```
 
-### Measured Results
-
-Adding sub-token extraction (`symbols` column in FTS5 with lower BM25 weight `0.5`
-and CamelCase phrase matching in `build_fts_query`) resolved partial identifier and
-filename-stem misses (`StripeSignature`, `Prorated`, `backup`) while preserving
-exact `snake_case` identifier matching:
+### Benchmark Results
 
 | Category | Queries | Precision@5 | Recall@5 | MRR | NDCG@5 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `semantic` | 10 | 0.200 | 1.000 | 0.950 | 0.963 |
-| `keyword` (before -> after fix) | 13 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 |
+| `keyword` (before -> after FTS5 sub-tokens) | 13 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 |
 | `code` | 9 | 0.748 | 1.000 | 1.000 | 1.000 |
 | `filtered` | 8 | 0.633 | 1.000 | 1.000 | 1.000 |
 | **Overall** (before -> after fix) | **40** | **0.595 -> 0.670** | **0.925 -> 1.000** | **0.912 -> 0.988** | **0.916 -> 0.991** |
 
-Note: For single-target semantic queries returning 5 results, maximum Precision@5 is
-`0.200` (`1/5`), whereas `Recall@5`, `MRR`, and `NDCG@5` measure top-5 coverage and
-ranking order.
+*Note: Single-target semantic queries returning 5 results have a maximum Precision@5 of `0.200` (`1/5`); `Recall@5`, `MRR`, and `NDCG@5` measure top-5 coverage and ranking quality.*
+
+### Run Unit & Integration Tests
+
+```powershell
+# Fast offline tests (skips tests that load MiniLM weights)
+python -m unittest discover -s backend/tests -v
+
+# Full suite including live model & evaluation tests
+$env:RECALLX_TEST_MODEL = "1"
+python -m unittest discover -s backend/tests -v
+```
