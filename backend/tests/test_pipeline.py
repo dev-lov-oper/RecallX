@@ -28,11 +28,12 @@ class PipelineTest(TestCase):
 
         output = StringIO()
         with redirect_stdout(output):
-            result = main([str(root), "--data-dir", str(data), "--offline"])
+            result = main([str(root), "--project", "SampleNotes", "--data-dir", str(data), "--offline"])
         self.assertEqual(result, 0)
         self.assertIn("[3/3] completed", output.getvalue())
         catalog = MetadataStore(data / "catalog.sqlite3")
         directory, = catalog.directories()
+        self.assertEqual(directory["project"], "SampleNotes")
         files = {Path(row["relative_path"]): row for row in catalog.files(directory["id"])}
         self.assertEqual({path: row["status"] for path, row in files.items()},
                          {Path("notes.md"): "indexed", Path("src/math.py"): "indexed",

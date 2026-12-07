@@ -167,6 +167,7 @@ class HighlightSpan(BaseModel):
 class SearchResult(BaseModel):
     file_id: str
     directory_id: int
+    project: str
     path: str
     relative_path: str
     kind: str
@@ -209,6 +210,7 @@ class FileChunkMatch(BaseModel):
 class FileSearchResult(BaseModel):
     file_id: str
     directory_id: int
+    project: str
     path: str
     relative_path: str
     kind: str
@@ -256,11 +258,17 @@ def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
     )
 
 
+def _row_project(row) -> str:
+    explicit = row["project_name"] if "project_name" in row.keys() else None
+    return explicit or Path(row["root_path"]).name or row["root_path"]
+
+
 def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
     chunk = hit.chunk
     contextual = generate_snippet(chunk.text, query, base_char=chunk.start_char, config=snippet_config)
     return SearchResult(
         file_id=row["id"], directory_id=row["directory_id"],
+        project=_row_project(row),
         path=str(Path(row["root_path"]) / row["relative_path"]),
         relative_path=row["relative_path"], kind=chunk.file.kind,
         extension=chunk.file.extension, modified_ns=row["modified_ns"],
@@ -337,6 +345,7 @@ def _to_file_result(group) -> FileSearchResult:
     return FileSearchResult(
         file_id=head.file_id,
         directory_id=head.directory_id,
+        project=head.project,
         path=head.path,
         relative_path=head.relative_path,
         kind=head.kind,

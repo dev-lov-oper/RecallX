@@ -7,9 +7,11 @@ From the project root, use the backend virtual environment to index a selected d
 This example uses PowerShell.
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --data-dir ".\data"
+.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --project "MyNotes" --data-dir ".\data"
 ```
 
+Pass multiple directories to index several projects in one run, or call `POST /projects/index`
+with `{"path": "C:\\Projects\\MyNotes", "project": "MyNotes"}` via the API.
 Add `--offline` to use the cached embedding model. Reuse the same data directory
 for incremental indexing. Progress shows completed and total file operations,
 the current relative path, and its outcome. The total includes removal of stale

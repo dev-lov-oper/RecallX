@@ -38,12 +38,32 @@ class SupersededRun(RuntimeError):
     """A newer scan owns this directory's indexing state."""
 
 
+def _default_project_name(root: Path | str) -> str:
+    path = Path(root)
+    return path.name or str(path)
+
+
+def normalize_project_name(project: str | None) -> str | None:
+    if project is None:
+        return None
+    if not isinstance(project, str):
+        raise ValueError("project name must be a string")
+    text = project.strip()
+    if not text or "\x00" in text or text in (".", "..") or "/" in text or "\\" in text:
+        raise ValueError("project name must be a non-empty single name without path separators")
+    return text
+
+
+def _row_project_name(row: sqlite3.Row) -> str:
+    return row["project"] or _default_project_name(row["path"])
+
+
 def _matches_project(row: sqlite3.Row, target: int | Path | str) -> bool:
     if isinstance(target, int):
         return row["id"] == target
     if isinstance(target, Path):
         return row["path_key"] == os.path.normcase(os.path.normpath(target))
-    return os.path.normcase(Path(row["path"]).name) == os.path.normcase(target)
+    return os.path.normcase(_row_project_name(row)) == os.path.normcase(target)
 
 
 def _matches_directory(root_path: str, relative_path: str, target: Path | tuple[str, ...]) -> bool:
@@ -65,6 +85,9 @@ class MetadataStore:
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(directories)")}
+            if "project" not in columns:
+                db.execute("ALTER TABLE directories ADD COLUMN project TEXT")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=30)
@@ -82,13 +105,25 @@ class MetadataStore:
                 raise SupersededRun("A newer scan has superseded this run")
             yield db
 
-    def start(self, root):
+    def start(self, root, project: str | None = None):
+        explicit_project = normalize_project_name(project)
+        stored_project = explicit_project or _default_project_name(root)
         with self.write() as db:
-            row = db.execute("""
-                INSERT INTO directories(path,path_key,generation,status) VALUES(?,?,1,'indexing')
-                ON CONFLICT(path_key) DO UPDATE SET generation=generation+1,status='indexing',error=NULL
-                RETURNING id,generation
-            """, (str(root), os.path.normcase(root))).fetchone()
+            if explicit_project is not None:
+                row = db.execute("""
+                    INSERT INTO directories(path,path_key,generation,status,project) VALUES(?,?,1,'indexing',?)
+                    ON CONFLICT(path_key) DO UPDATE SET
+                        generation=generation+1,status='indexing',error=NULL,project=excluded.project
+                    RETURNING id,generation
+                """, (str(root), os.path.normcase(root), stored_project)).fetchone()
+            else:
+                row = db.execute("""
+                    INSERT INTO directories(path,path_key,generation,status,project) VALUES(?,?,1,'indexing',?)
+                    ON CONFLICT(path_key) DO UPDATE SET
+                        generation=generation+1,status='indexing',error=NULL,
+                        project=COALESCE(NULLIF(directories.project,''),excluded.project)
+                    RETURNING id,generation
+                """, (str(root), os.path.normcase(root), stored_project)).fetchone()
             return tuple(row)
 
     def finish(self, run, error=None):
@@ -118,23 +153,27 @@ class MetadataStore:
         """Fetch authoritative metadata for a batch of search candidates."""
         with closing(self._connect()) as db:
             rows = db.execute("""
-                SELECT files.*, directories.path AS root_path
+                SELECT files.*, directories.path AS root_path, directories.project AS project_name
                 FROM files JOIN directories ON directories.id=files.directory_id
                 WHERE files.status='indexed' AND files.id IN (SELECT value FROM json_each(?))
             """, (json.dumps(list(set(file_ids))),))
             return {row["id"]: row for row in rows}
 
-    def project_summaries(self) -> list[sqlite3.Row]:
+    def project_summaries(self, directory_id: int | None = None) -> list[sqlite3.Row]:
         """Return indexed roots and their searchable file counts."""
         with closing(self._connect()) as db:
-            return db.execute("""
-                SELECT directories.id, directories.path, directories.status, directories.error,
+            where_sql = "WHERE directories.id=?" if directory_id is not None else ""
+            params = (directory_id,) if directory_id is not None else ()
+            return db.execute(f"""
+                SELECT directories.id, directories.path, directories.project,
+                       directories.status, directories.error,
                        COUNT(CASE WHEN files.status='indexed' THEN 1 END) AS indexed_files
                 FROM directories
                 LEFT JOIN files ON files.directory_id=directories.id
+                {where_sql}
                 GROUP BY directories.id
                 ORDER BY directories.id
-            """).fetchall()
+            """, params).fetchall()
 
     def filter_file_ids(self, *, projects: Sequence[int | Path | str] = (),
                         directories: Sequence[Path | tuple[str, ...]] = ()) -> list[str]:
@@ -143,7 +182,7 @@ class MetadataStore:
             params: list[str] = []
             clauses = ["files.status='indexed'"]
             if projects:
-                dir_rows = db.execute("SELECT id, path, path_key FROM directories ORDER BY id").fetchall()
+                dir_rows = db.execute("SELECT id, path, path_key, project FROM directories ORDER BY id").fetchall()
                 dir_ids = [row["id"] for row in dir_rows
                            if any(_matches_project(row, target) for target in projects)]
                 if not dir_ids:

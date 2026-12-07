@@ -313,3 +313,75 @@ class SearchTest(TestCase):
                     chunk_hit, = file_hit["chunks"]
                     self.assertEqual(chunk_hit["chunk_number"], 3)
                     self.assertEqual(chunk_hit["highlighted_snippet"], hit["highlighted_snippet"])
+
+    def test_project_aware_indexing_endpoint_and_collision_safe_search(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data = base / "data"
+            work_dir = base / "work" / "api"
+            personal_dir = base / "personal" / "api"
+            (work_dir / "routes").mkdir(parents=True)
+            (personal_dir / "notes").mkdir(parents=True)
+            (work_dir / "routes" / "auth.py").write_text("def verify_work_token(): return True\n")
+            (work_dir / "README.md").write_text("Work API docs.\n")
+            (personal_dir / "notes" / "todo.md").write_text("Personal API notes.\n")
+
+            with patch("backend.app.main.TextEmbedder") as model:
+                model.return_value.embed_chunks.side_effect = lambda chunks: [
+                    EmbeddedChunk(chunk, _vec(0, idx + 1, 0.1 * (idx + 1)))
+                    for idx, chunk in enumerate(chunks)
+                ]
+                model.return_value.embed_query.return_value = _vec(0)
+                with TestClient(create_app(data)) as client:
+                    # Invalid indexing inputs return 422.
+                    for body in (
+                        {"path": "relative/dir"},
+                        {"path": str(base / "missing")},
+                        {"path": str(work_dir), "project": "bad/name"},
+                    ):
+                        self.assertEqual(client.post("/projects/index", json=body).status_code, 422)
+
+                    r1 = client.post("/projects/index", json={"path": str(work_dir), "project": "WorkAPI"})
+                    self.assertEqual(r1.status_code, 200)
+                    p1 = r1.json()
+                    self.assertEqual((p1["name"], p1["indexed_files"], p1["errors"]), ("WorkAPI", 2, 0))
+
+                    r2 = client.post("/projects/index", json={"path": str(personal_dir), "project": "PersonalAPI"})
+                    self.assertEqual(r2.status_code, 200)
+                    p2 = r2.json()
+                    self.assertEqual((p2["name"], p2["indexed_files"], p2["errors"]), ("PersonalAPI", 1, 0))
+
+                    self.assertEqual(client.get(f"/projects/{p1['directory_id']}").json()["name"], "WorkAPI")
+                    self.assertEqual(client.get("/projects/999").status_code, 404)
+
+                    # Old folder name does not collide once directories have distinct project names.
+                    self.assertEqual(
+                        client.post("/search", json={"query": "api", "project": "api"}).json()["results"],
+                        [],
+                    )
+                    # Excluded/hidden directory returns 422 rather than 503 storage error.
+                    hidden_dir = base / ".hidden_proj"
+                    hidden_dir.mkdir()
+                    self.assertEqual(
+                        client.post("/projects/index", json={"path": str(hidden_dir)}).status_code,
+                        422,
+                    )
+
+                    # Search across all indexed projects when no filter is given.
+                    all_hits = client.post("/search", json={"query": "api", "limit": 10}).json()["results"]
+                    self.assertEqual({h["project"] for h in all_hits}, {"WorkAPI", "PersonalAPI"})
+
+                    # Filter by custom project name, directory + file_type, and selected directory.
+                    work_py = client.post(
+                        "/search",
+                        json={"query": "token", "project": "WorkAPI", "file_type": ".py"},
+                    ).json()["results"]
+                    self.assertEqual([(h["project"], Path(h["relative_path"])) for h in work_py],
+                                     [("WorkAPI", Path("routes/auth.py"))])
+
+                    personal_only = client.get(
+                        "/search",
+                        params={"query": "notes", "directory": str(personal_dir)},
+                    ).json()["results"]
+                    self.assertEqual([(h["project"], h["directory_id"]) for h in personal_only],
+                                     [("PersonalAPI", p2["directory_id"])])

@@ -4,12 +4,13 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from threading import Lock
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+from pydantic import BaseModel, StrictStr, ValidationError, field_validator
 
 from .embeddings import TextEmbedder
-from .metadata import MetadataStore
+from .indexing import index_directory
+from .metadata import MetadataStore, normalize_project_name
 from .search import (
     FileSearchResponse,
     HealthResponse,
@@ -82,6 +83,44 @@ def _run_backend(call):
         raise HTTPException(503, "RecallX search storage is currently unavailable.") from exc
 
 
+class IndexProjectRequest(BaseModel):
+    path: StrictStr
+    project: StrictStr | None = None
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _validate_path(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("path must be a string")
+        text = value.strip()
+        if not text or "\x00" in text:
+            raise ValueError("path must not be empty")
+        target = Path(text)
+        if not target.is_absolute() or ".." in target.parts:
+            raise ValueError("Select an absolute directory path without '..' components")
+        return text
+
+    @field_validator("project", mode="before")
+    @classmethod
+    def _validate_project(cls, value):
+        return normalize_project_name(value)
+
+
+class IndexProjectResponse(ProjectInfo):
+    errors: int
+
+
+def _row_to_project_info(row: sqlite3.Row) -> ProjectInfo:
+    return ProjectInfo(
+        directory_id=row["id"],
+        name=row["project"] or Path(row["path"]).name or row["path"],
+        path=row["path"],
+        status=row["status"],
+        error=row["error"],
+        indexed_files=row["indexed_files"],
+    )
+
+
 def create_app(data_dir: Path | str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -120,22 +159,47 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     @app.get("/projects")
     def list_projects() -> ProjectsResponse:
         _, catalog, _ = resources()
+        return _run_backend(lambda: ProjectsResponse(
+            projects=[_row_to_project_info(row) for row in catalog.project_summaries()]
+        ))
+
+    @app.get("/projects/{directory_id}")
+    def get_project(directory_id: int = ApiPath(..., ge=1)) -> ProjectInfo:
+        _, catalog, _ = resources()
 
         def load():
-            rows = catalog.project_summaries()
-            return ProjectsResponse(projects=[
-                ProjectInfo(
-                    directory_id=row["id"],
-                    name=Path(row["path"]).name or row["path"],
-                    path=row["path"],
-                    status=row["status"],
-                    error=row["error"],
-                    indexed_files=row["indexed_files"],
-                )
-                for row in rows
-            ])
+            rows = catalog.project_summaries(directory_id)
+            if not rows:
+                raise HTTPException(404, f"Project {directory_id} was not found.")
+            return _row_to_project_info(rows[0])
 
         return _run_backend(load)
+
+    @app.post("/projects/index")
+    def index_project(request: IndexProjectRequest) -> IndexProjectResponse:
+        get_encoder, catalog, vectors = resources()
+        target = Path(request.path)
+        if not target.is_dir():
+            raise HTTPException(422, f"Directory does not exist: {request.path}")
+        errors = 0
+
+        def track(event):
+            nonlocal errors
+            errors = event.errors
+
+        def execute():
+            try:
+                directory_id = index_directory(
+                    target, catalog, get_encoder(), vectors,
+                    project=request.project, on_progress=track,
+                )
+            except (ValueError, NotADirectoryError, PermissionError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            row, = catalog.project_summaries(directory_id)
+            info = _row_to_project_info(row)
+            return IndexProjectResponse(**info.model_dump(), errors=errors)
+
+        return _run_backend(execute)
 
     @app.post("/search")
     def search_chunks(request: SearchRequest) -> SearchResponse:

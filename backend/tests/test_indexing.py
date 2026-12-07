@@ -117,6 +117,22 @@ class IndexingTest(TestCase):
         self.scan()
         self.assertEqual(self.catalog.get_file(row["id"])["status"], "indexed")
 
+    def test_project_naming_migration_and_reindexing(self):
+        # Simulate an older SQLite database lacking the project column.
+        legacy_db = self.root.parent / "state" / "legacy.sqlite3"
+        legacy = MetadataStore(legacy_db)
+        with legacy.write() as db:
+            db.execute("ALTER TABLE directories DROP COLUMN project")
+        migrated = MetadataStore(legacy_db)
+        directory_id = index_directory(self.root, migrated, self.embedder, self.vectors, project="WorkNotes")
+        summary, = migrated.project_summaries(directory_id)
+        self.assertEqual((summary["project"], summary["indexed_files"]), ("WorkNotes", 1))
+        # Re-indexing without an explicit project preserves the assigned project name.
+        index_directory(self.root, migrated, self.embedder, self.vectors)
+        self.assertEqual(migrated.project_summaries(directory_id)[0]["project"], "WorkNotes")
+        with self.assertRaises(ValueError):
+            index_directory(self.root, migrated, self.embedder, self.vectors, project="bad/name")
+
     @skipUnless(os.getenv("RECALLX_TEST_MODEL") == "1", "requires cached MiniLM weights")
     def test_catalog_ids_match_real_chroma_records(self):
         from backend.app.embeddings import TextEmbedder

@@ -60,12 +60,13 @@ def _index_file(file, catalog, run, embedder, vectors):
 
 
 def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors, *,
+                    project: str | None = None,
                     on_progress: Callable[[IndexProgress], None] | None = None) -> int:
     """Refresh one root, emitting snapshots before and after each file operation."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("Select an absolute directory path without '..' components")
-    run = catalog.start(root)
+    run = catalog.start(root, project=project)
     progress = IndexProgress(run[0], "scanning")
 
     def report(**changes):
