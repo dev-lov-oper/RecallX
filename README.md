@@ -56,8 +56,12 @@ keyword search across identifiers, function names, filenames, and technical term
 without invoking vector search or embeddings. Use `POST /search/hybrid`,
 `GET /search/hybrid`, `POST /search/hybrid/files`, or `GET /search/hybrid/files`
 to combine semantic and keyword retrieval using `fusion_strategy` (`rrf` or
-`weighted_score`), `rrf_k`, `semantic_weight`, and `keyword_weight`.
-`GET /projects` lists indexed projects and file counts, and `GET /health` reports
+`weighted_score`), `rrf_k`, `semantic_weight`, and `keyword_weight`. Completed
+searches are stored locally in SQLite: use `GET /history`, `POST /history/{id}/run`,
+`DELETE /history/{id}`, and `DELETE /history` to inspect, re-run, or clear recent
+history; `POST /queries`, `GET /queries`, `POST /queries/{id}/run`, and
+`DELETE /queries/{id}` to manage named reusable queries; and `GET /suggestions`
+for prefix-based query, filename, and identifier suggestions. `GET /projects` lists indexed projects and file counts, and `GET /health` reports
 service readiness. An empty index returns an empty array.
 Search uses the cached indexing model and checks file eligibility in SQLite.
 

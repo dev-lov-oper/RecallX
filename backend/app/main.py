@@ -4,11 +4,15 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from threading import Lock
 
-from fastapi import Depends, FastAPI, HTTPException, Path as ApiPath, Query
+from dataclasses import asdict
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Path as ApiPath, Query
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, StrictStr, ValidationError, field_validator
+from pydantic import BaseModel, Field, StrictBool, StrictStr, StringConstraints, ValidationError, field_validator
+from typing import Annotated, Literal
 
 from .embeddings import TextEmbedder
+from .history import DuplicateQueryNameError, SearchHistoryStore, SearchMode
 from .indexing import index_directory
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, normalize_project_name
@@ -20,6 +24,7 @@ from .search import (
     ProjectsResponse,
     SearchRequest,
     SearchResponse,
+    _normalize_projects,
     hybrid_search,
     hybrid_search_files,
     keyword_search,
@@ -133,6 +138,69 @@ class IndexProjectResponse(ProjectInfo):
     errors: int
 
 
+class HistoryItemResponse(BaseModel):
+    id: int
+    query: str
+    mode: SearchMode
+    grouped: bool
+    filters: dict
+    request: dict
+    result_count: int
+    use_count: int
+    created_ns: int
+    last_used_ns: int
+
+
+class HistoryListResponse(BaseModel):
+    history: list[HistoryItemResponse]
+
+
+class ClearHistoryResponse(BaseModel):
+    deleted: int
+
+
+class SavedQueryCreateRequest(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    mode: SearchMode = "hybrid"
+    grouped: StrictBool = False
+    description: StrictStr | None = None
+    request: SearchRequest
+
+
+class SavedQueryResponse(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    query: str
+    mode: SearchMode
+    grouped: bool
+    request: dict
+    use_count: int
+    created_ns: int
+    last_used_ns: int | None = None
+
+
+class SavedQueriesListResponse(BaseModel):
+    queries: list[SavedQueryResponse]
+
+
+class RunQueryOverrides(BaseModel):
+    limit: int | None = Field(default=None, ge=1, le=100, strict=True)
+    offset: int | None = Field(default=None, ge=0, le=100_000, strict=True)
+
+
+class SuggestionResponse(BaseModel):
+    text: str
+    source: Literal["history", "saved", "filename", "term"]
+    mode: SearchMode | None = None
+    history_id: int | None = None
+    saved_query_id: int | None = None
+
+
+class SuggestionsListResponse(BaseModel):
+    suggestions: list[SuggestionResponse]
+
+
 def _row_to_project_info(row: sqlite3.Row) -> ProjectInfo:
     return ProjectInfo(
         directory_id=row["id"],
@@ -150,6 +218,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         directory = Path(data_dir or os.environ.get("RECALLX_DATA_DIR") or "data")
         catalog = MetadataStore(directory / "catalog.sqlite3")
         keywords = KeywordChunkStore(directory / "catalog.sqlite3")
+        history = SearchHistoryStore(directory / "catalog.sqlite3")
         embedder = None
         lock = Lock()
 
@@ -166,6 +235,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         with closing(TextChunkStore(directory / "chroma")) as vectors:
             app.state.search_resources = (get_encoder, catalog, vectors)
             app.state.keyword_store = keywords
+            app.state.history_store = history
             yield
 
     app = FastAPI(title="RecallX API", lifespan=lifespan)
@@ -181,6 +251,53 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         if store is None:
             raise HTTPException(503, "RecallX keyword search service is not initialized.")
         return store
+
+    def history_store() -> SearchHistoryStore:
+        store = getattr(app.state, "history_store", None)
+        if store is None:
+            raise HTTPException(503, "RecallX search history service is not initialized.")
+        return store
+
+    def execute_search(request: SearchRequest, *, mode: SearchMode, grouped: bool,
+                       legacy_post: bool = False):
+        get_encoder, catalog, vectors = resources()
+        if mode == "semantic":
+            if grouped:
+                response = search_files(request, get_encoder, catalog, vectors)
+            elif legacy_post:
+                response = search(request, get_encoder, catalog, vectors)
+            else:
+                response = search_paginated(request, get_encoder, catalog, vectors)
+        elif mode == "keyword":
+            kw = keyword_store()
+            response = (
+                keyword_search_files(request, catalog, kw)
+                if grouped
+                else keyword_search(request, catalog, kw)
+            )
+        else:
+            kw = keyword_store()
+            response = (
+                hybrid_search_files(request, get_encoder, catalog, vectors, kw)
+                if grouped
+                else hybrid_search(request, get_encoder, catalog, vectors, kw)
+            )
+        history_store().record(
+            request.model_dump(exclude_none=True),
+            mode=mode,
+            grouped=grouped,
+            result_count=len(response.results),
+        )
+        return response
+
+    def apply_overrides(stored_request: dict, overrides: RunQueryOverrides | None) -> SearchRequest:
+        data = dict(stored_request)
+        if overrides is not None:
+            if overrides.limit is not None:
+                data["limit"] = overrides.limit
+            if overrides.offset is not None:
+                data["offset"] = overrides.offset
+        return SearchRequest(**data)
 
     @app.get("/health")
     def health() -> HealthResponse:
@@ -234,67 +351,196 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
 
     @app.post("/search")
     def search_chunks(request: SearchRequest) -> SearchResponse:
-        return _run_backend(lambda: search(request, *resources()))
+        return _run_backend(lambda: execute_search(request, mode="semantic", grouped=False, legacy_post=True))
 
     @app.get("/search")
     def search_chunks_get(request: SearchRequest = Depends(_query_search_request)) -> PaginatedSearchResponse:
-        return _run_backend(lambda: search_paginated(request, *resources()))
+        return _run_backend(lambda: execute_search(request, mode="semantic", grouped=False))
 
     @app.post("/search/files")
     def search_grouped_files(request: SearchRequest) -> FileSearchResponse:
-        return _run_backend(lambda: search_files(request, *resources()))
+        return _run_backend(lambda: execute_search(request, mode="semantic", grouped=True))
 
     @app.get("/search/files")
     def search_grouped_files_get(request: SearchRequest = Depends(_query_search_request)) -> FileSearchResponse:
-        return _run_backend(lambda: search_files(request, *resources()))
+        return _run_backend(lambda: execute_search(request, mode="semantic", grouped=True))
 
     @app.post("/search/keyword")
     def search_keyword_chunks(request: SearchRequest) -> PaginatedSearchResponse:
-        _, catalog, _ = resources()
-        return _run_backend(lambda: keyword_search(request, catalog, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="keyword", grouped=False))
 
     @app.get("/search/keyword")
     def search_keyword_chunks_get(
         request: SearchRequest = Depends(_query_search_request),
     ) -> PaginatedSearchResponse:
-        _, catalog, _ = resources()
-        return _run_backend(lambda: keyword_search(request, catalog, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="keyword", grouped=False))
 
     @app.post("/search/keyword/files")
     def search_keyword_files(request: SearchRequest) -> FileSearchResponse:
-        _, catalog, _ = resources()
-        return _run_backend(lambda: keyword_search_files(request, catalog, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="keyword", grouped=True))
 
     @app.get("/search/keyword/files")
     def search_keyword_files_get(
         request: SearchRequest = Depends(_query_search_request),
     ) -> FileSearchResponse:
-        _, catalog, _ = resources()
-        return _run_backend(lambda: keyword_search_files(request, catalog, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="keyword", grouped=True))
 
     @app.post("/search/hybrid")
     def search_hybrid_chunks(request: SearchRequest) -> PaginatedSearchResponse:
-        get_encoder, catalog, vectors = resources()
-        return _run_backend(lambda: hybrid_search(request, get_encoder, catalog, vectors, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="hybrid", grouped=False))
 
     @app.get("/search/hybrid")
     def search_hybrid_chunks_get(
         request: SearchRequest = Depends(_query_search_request),
     ) -> PaginatedSearchResponse:
-        get_encoder, catalog, vectors = resources()
-        return _run_backend(lambda: hybrid_search(request, get_encoder, catalog, vectors, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="hybrid", grouped=False))
 
     @app.post("/search/hybrid/files")
     def search_hybrid_files(request: SearchRequest) -> FileSearchResponse:
-        get_encoder, catalog, vectors = resources()
-        return _run_backend(lambda: hybrid_search_files(request, get_encoder, catalog, vectors, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="hybrid", grouped=True))
 
     @app.get("/search/hybrid/files")
     def search_hybrid_files_get(
         request: SearchRequest = Depends(_query_search_request),
     ) -> FileSearchResponse:
-        get_encoder, catalog, vectors = resources()
-        return _run_backend(lambda: hybrid_search_files(request, get_encoder, catalog, vectors, keyword_store()))
+        return _run_backend(lambda: execute_search(request, mode="hybrid", grouped=True))
+
+    @app.get("/history")
+    def list_search_history(
+        limit: int = Query(default=20, ge=1, le=100),
+        mode: SearchMode | None = Query(default=None),
+    ) -> HistoryListResponse:
+        store = history_store()
+        return _run_backend(lambda: HistoryListResponse(
+            history=[HistoryItemResponse(**asdict(entry)) for entry in store.list_history(limit=limit, mode=mode)]
+        ))
+
+    @app.post("/history/{history_id}/run")
+    def rerun_history_query(
+        history_id: int = ApiPath(..., ge=1),
+        overrides: RunQueryOverrides | None = Body(default=None),
+    ) -> PaginatedSearchResponse | FileSearchResponse:
+        store = history_store()
+
+        def run():
+            entry = store.get_history(history_id)
+            if entry is None:
+                raise HTTPException(404, f"History entry {history_id} was not found.")
+            req = apply_overrides(entry.request, overrides)
+            return execute_search(req, mode=entry.mode, grouped=entry.grouped)
+
+        return _run_backend(run)
+
+    @app.delete("/history/{history_id}")
+    def delete_history_entry(history_id: int = ApiPath(..., ge=1)) -> ClearHistoryResponse:
+        store = history_store()
+
+        def remove():
+            if not store.delete_history(history_id):
+                raise HTTPException(404, f"History entry {history_id} was not found.")
+            return ClearHistoryResponse(deleted=1)
+
+        return _run_backend(remove)
+
+    @app.delete("/history")
+    def clear_search_history() -> ClearHistoryResponse:
+        store = history_store()
+        return _run_backend(lambda: ClearHistoryResponse(deleted=store.clear_history()))
+
+    @app.get("/queries")
+    def list_saved_queries() -> SavedQueriesListResponse:
+        store = history_store()
+        return _run_backend(lambda: SavedQueriesListResponse(
+            queries=[SavedQueryResponse(**asdict(entry)) for entry in store.list_saved_queries()]
+        ))
+
+    @app.post("/queries")
+    def create_saved_query(payload: SavedQueryCreateRequest) -> SavedQueryResponse:
+        store = history_store()
+
+        def create():
+            try:
+                entry = store.save_query(
+                    name=payload.name,
+                    mode=payload.mode,
+                    grouped=payload.grouped,
+                    description=payload.description,
+                    request_data=payload.request.model_dump(exclude_none=True),
+                )
+            except DuplicateQueryNameError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return SavedQueryResponse(**asdict(entry))
+
+        return _run_backend(create)
+
+    @app.get("/queries/{query_id}")
+    def get_saved_query(query_id: int = ApiPath(..., ge=1)) -> SavedQueryResponse:
+        store = history_store()
+
+        def load():
+            entry = store.get_saved_query(query_id)
+            if entry is None:
+                raise HTTPException(404, f"Saved query {query_id} was not found.")
+            return SavedQueryResponse(**asdict(entry))
+
+        return _run_backend(load)
+
+    @app.post("/queries/{query_id}/run")
+    def run_saved_query(
+        query_id: int = ApiPath(..., ge=1),
+        overrides: RunQueryOverrides | None = Body(default=None),
+    ) -> PaginatedSearchResponse | FileSearchResponse:
+        store = history_store()
+
+        def run():
+            entry = store.get_saved_query(query_id)
+            if entry is None:
+                raise HTTPException(404, f"Saved query {query_id} was not found.")
+            req = apply_overrides(entry.request, overrides)
+            result = execute_search(req, mode=entry.mode, grouped=entry.grouped)
+            store.mark_saved_query_used(query_id)
+            return result
+
+        return _run_backend(run)
+
+    @app.delete("/queries/{query_id}")
+    def delete_saved_query(query_id: int = ApiPath(..., ge=1)) -> ClearHistoryResponse:
+        store = history_store()
+
+        def remove():
+            if not store.delete_saved_query(query_id):
+                raise HTTPException(404, f"Saved query {query_id} was not found.")
+            return ClearHistoryResponse(deleted=1)
+
+        return _run_backend(remove)
+
+    @app.get("/suggestions")
+    def get_search_suggestions(
+        q: str = Query(default=""),
+        limit: int = Query(default=10, ge=1, le=50),
+        project: list[str] | None = Query(default=None),
+    ) -> SuggestionsListResponse:
+        _, catalog, _ = resources()
+        store = history_store()
+        if "\x00" in q:
+            raise HTTPException(422, "Query prefix must not contain null bytes.")
+        try:
+            projects = None if project is None else _normalize_projects(
+                _collapse_query_param([_parse_query_int_or_str(p) for p in project])
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        def load():
+            file_ids = catalog.filter_file_ids(projects=projects) if projects is not None else None
+            items = store.suggestions(q, limit=limit, file_ids=file_ids)
+            return SuggestionsListResponse(
+                suggestions=[SuggestionResponse(**asdict(item)) for item in items]
+            )
+
+        return _run_backend(load)
 
     return app
 
