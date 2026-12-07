@@ -143,3 +143,31 @@ skip embedding. Changed files replace their chunks under the same ID. A complete
 scan removes vectors for files no longer discovered and retains their catalog rows.
 Failed and interrupted writes are retried on the next scan. A directory-level
 discovery error is recorded and raised before any missing-file reconciliation.
+
+## Search Evaluation
+
+Run the 40-query multi-project evaluation suite (`semantic`, `keyword`, `code`, and
+`filtered` queries across three indexed projects) with cached MiniLM weights:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.evaluate
+```
+
+### Measured Results
+
+Adding sub-token extraction (`symbols` column in FTS5 with lower BM25 weight `0.5`
+and CamelCase phrase matching in `build_fts_query`) resolved partial identifier and
+filename-stem misses (`StripeSignature`, `Prorated`, `backup`) while preserving
+exact `snake_case` identifier matching:
+
+| Category | Queries | Precision@5 | Recall@5 | MRR | NDCG@5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `semantic` | 10 | 0.200 | 1.000 | 0.950 | 0.963 |
+| `keyword` (before -> after fix) | 13 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 |
+| `code` | 9 | 0.748 | 1.000 | 1.000 | 1.000 |
+| `filtered` | 8 | 0.633 | 1.000 | 1.000 | 1.000 |
+| **Overall** (before -> after fix) | **40** | **0.595 -> 0.670** | **0.925 -> 1.000** | **0.912 -> 0.988** | **0.916 -> 0.991** |
+
+Note: For single-target semantic queries returning 5 results, maximum Precision@5 is
+`0.200` (`1/5`), whereas `Recall@5`, `MRR`, and `NDCG@5` measure top-5 coverage and
+ranking order.

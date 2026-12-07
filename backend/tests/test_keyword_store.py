@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -18,6 +19,7 @@ class KeywordStoreTest(TestCase):
         self.assertEqual(build_fts_query("verify*"), '"verify"*')
         self.assertEqual(build_fts_query("if not"), '"if" AND "not"')
         self.assertEqual(build_fts_query("foo OR bar"), '"foo" OR "bar"')
+        self.assertEqual(build_fts_query("StripeSignature"), '("StripeSignature" OR "Stripe Signature")')
         self.assertIsNone(build_fts_query("--- ???"))
 
     def test_exact_identifier_filename_technical_term_and_filters(self):
@@ -79,3 +81,32 @@ class KeywordStoreTest(TestCase):
             # Deletion cleans up FTS entries.
             keywords.delete_file(ids["config"])
             self.assertEqual(keywords.search("HTTP/2"), [])
+
+    def test_camel_case_and_snake_case_subtoken_matching_and_legacy_migration(self):
+        import sqlite3
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            db_path = base / "catalog.sqlite3"
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.execute("CREATE VIRTUAL TABLE chunk_fts USING fts5(file_id UNINDEXED, content)")
+            catalog = MetadataStore(db_path)
+            keywords = KeywordChunkStore(db_path)
+            proj = base / "Repo"
+            run = catalog.start(proj, project="Repo")
+            rel = Path("scripts/backup_index.sh")
+            text = "def verifyStripeSignature():\n    return 'backup_index'\n"
+            scanned = ScannedFile(proj / rel, rel, "source", ".sh", len(text), 50)
+            file_id, _ = catalog.observe(run, scanned, "hash-sub")
+            with catalog.write(run) as db:
+                db.execute("UPDATE files SET status='indexed' WHERE id=?", (file_id,))
+                keywords.replace_file(
+                    file_id,
+                    scanned,
+                    [TextChunk(file_id, scanned, 1, 0, len(text), text, "utf-8", "ok")],
+                    db=db,
+                )
+            catalog.finish(run)
+
+            self.assertEqual([h.file_id for h in keywords.search("StripeSignature")], [file_id])
+            self.assertEqual([h.file_id for h in keywords.search("backup")], [file_id])

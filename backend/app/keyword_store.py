@@ -22,12 +22,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
     file_name,
     relative_path,
     content,
+    symbols,
     tokenize="unicode61 tokenchars '_'"
 );
 """
 
 _QUERY_TOKEN_RE = re.compile(r'"[^"]*"|\S+')
 _WORD_RE = re.compile(r"\w+")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,23 @@ class KeywordHit:
     score: float
 
 
+def _split_camel(token: str) -> list[str]:
+    return [part for part in _CAMEL_BOUNDARY_RE.split(token) if part]
+
+
+def _extract_symbol_tokens(*texts: str) -> str:
+    tokens: list[str] = []
+    for text in texts:
+        for word in _WORD_RE.findall(text):
+            for snake_part in word.split("_"):
+                if not snake_part:
+                    continue
+                camel_parts = _split_camel(snake_part)
+                if len(camel_parts) > 1 or "_" in word:
+                    tokens.extend(camel_parts)
+    return " ".join(tokens)
+
+
 def build_fts_query(query: str) -> str | None:
     """Translate user input into a safe FTS5 MATCH expression for code and filenames."""
     parts: list[str] = []
@@ -63,6 +82,11 @@ def build_fts_query(query: str) -> str | None:
             continue
         phrase = " ".join(words)
         term = f'"{phrase}"*' if is_prefix else f'"{phrase}"'
+        if not is_prefix and len(words) == 1 and "_" not in words[0]:
+            camel_parts = _split_camel(words[0])
+            if len(camel_parts) > 1:
+                camel_phrase = " ".join(camel_parts)
+                term = f'({term} OR "{camel_phrase}")'
         if parts and parts[-1] != "OR":
             parts.append("AND")
         parts.append(term)
@@ -85,6 +109,13 @@ class KeywordChunkStore:
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
+            existing = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_fts'"
+            ).fetchone()
+            if existing is not None:
+                cols = {row["name"] for row in db.execute("PRAGMA table_info(chunk_fts)")}
+                if "symbols" not in cols:
+                    db.execute("DROP TABLE chunk_fts")
             db.executescript(_FTS_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
@@ -123,6 +154,7 @@ class KeywordChunkStore:
                 file.relative_path.name,
                 str(file.relative_path),
                 chunk.text,
+                _extract_symbol_tokens(file.relative_path.name, str(file.relative_path), chunk.text),
             )
             for chunk in chunks
         ]
@@ -133,8 +165,8 @@ class KeywordChunkStore:
                 conn.executemany("""
                     INSERT INTO chunk_fts(
                         file_id, chunk_number, kind, extension, start_char, end_char,
-                        file_name, relative_path, content
-                    ) VALUES(?,?,?,?,?,?,?,?,?)
+                        file_name, relative_path, content, symbols
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 """, rows)
 
         if db is not None:
@@ -201,7 +233,7 @@ class KeywordChunkStore:
                 chunk_fts.start_char,
                 chunk_fts.end_char,
                 chunk_fts.content,
-                bm25(chunk_fts, 3.0, 2.0, 1.0) AS rank_score,
+                bm25(chunk_fts, 3.0, 2.0, 1.0, 0.5) AS rank_score,
                 files.directory_id,
                 files.relative_path,
                 files.modified_ns,
