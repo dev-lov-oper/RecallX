@@ -43,3 +43,36 @@ Writing the same file ID and chunk number updates that record. Use
 `delete(file_id, chunk_number)` to remove one chunk or `delete_file(file_id)`
 to remove all chunks for a file. Upsert accepts partial batches, so an indexing
 caller must explicitly remove obsolete chunk numbers when a file shrinks.
+
+## SQLite indexing catalog
+
+`index_directory` refreshes one explicitly selected directory. Open the same catalog
+and Chroma directory together on subsequent runs.
+
+```python
+from backend.app.embeddings import TextEmbedder
+from backend.app.indexing import index_directory
+from backend.app.metadata import MetadataStore
+from backend.app.vector_store import TextChunkStore
+
+catalog = MetadataStore("data/catalog.sqlite3")
+vectors = TextChunkStore("data/chroma")
+try:
+    directory_id = index_directory(selected_absolute_path, catalog, TextEmbedder(), vectors)
+    for file in catalog.files(directory_id):
+        print(file["relative_path"], file["status"], file["error"])
+finally:
+    vectors.close()
+```
+
+SQLite owns file IDs, paths, byte sizes, nanosecond modification times, SHA-256
+hashes, indexing status and errors. Chroma holds vectors and chunk snapshots.
+Use `catalog.get_file(hit.chunk.file_id)` to check a hit's current file state.
+The catalog assigns new IDs to files on first discovery. Existing vectors written
+directly through the low-level store keep their original IDs and remain unmanaged.
+
+Rescans hash the exact source bytes used for extraction. Unchanged indexed files
+skip embedding. Changed files replace their chunks under the same ID. A complete
+scan removes vectors for files no longer discovered and retains their catalog rows.
+Failed and interrupted writes are retried on the next scan. A directory-level
+discovery error is recorded and raised before any missing-file reconciliation.

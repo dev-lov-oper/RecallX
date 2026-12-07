@@ -55,7 +55,7 @@ def directory_handle(path, parent_fd=None):
 
 
 
-def read_regular_file(path: Path) -> bytes:
+def read_regular_file(path: Path, *, expected_stat: tuple[int, int] | None = None) -> bytes:
     """Read a scanner result without following links introduced after discovery."""
     with ExitStack() as stack:
         parent_fd = None
@@ -77,6 +77,14 @@ def read_regular_file(path: Path) -> bytes:
         else:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise OSError("Expected a regular file")
-            return stream.read()
+            if expected_stat is not None and (info.st_size, info.st_mtime_ns) != expected_stat:
+                raise OSError("File changed after discovery")
+            data = stream.read()
+            if expected_stat is not None:
+                after = os.fstat(fd)
+                if (len(data), after.st_mtime_ns) != expected_stat or after.st_size != len(data):
+                    raise OSError("File changed during extraction")
+            return data

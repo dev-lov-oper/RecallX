@@ -45,13 +45,18 @@ def _extract_text(data: bytes) -> ExtractionResult:
 _EXTRACTORS = dict.fromkeys(TEXT | SOURCE, _extract_text)
 
 
+def extract_bytes(file: ScannedFile, data: bytes) -> ExtractionResult:
+    """Decode the same byte snapshot used to compute the indexing hash."""
+    extractor = _EXTRACTORS.get(file.path.suffix.casefold())
+    return extractor(data) if extractor else ExtractionResult("unsupported")
+
+
 def extract_file(file: ScannedFile) -> ExtractionResult:
     """Extract one scanner result. A failed read does not interrupt an indexing batch."""
-    extractor = _EXTRACTORS.get(file.path.suffix.casefold())
-    if extractor is None:
+    if file.path.suffix.casefold() not in _EXTRACTORS:
         return ExtractionResult("unsupported")
     try:
         data = read_regular_file(file.path)
     except OSError:
         return ExtractionResult("unreadable")
-    return extractor(data)
+    return extract_bytes(file, data)

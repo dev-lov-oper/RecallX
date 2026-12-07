@@ -30,7 +30,7 @@ class ScannedFile:
     modified_ns: int
 
 
-def scan_directory(root: Path | str) -> list[ScannedFile]:
+def scan_directory(root: Path | str, *, strict: bool = False) -> list[ScannedFile]:
     """Return supported files sorted by relative path. An invalid root raises an error."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
@@ -50,11 +50,11 @@ def scan_directory(root: Path | str) -> list[ScannedFile]:
             fd = stack.enter_context(directory_handle(directory, fd))
         if os.name == "nt" and root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN:
             raise ValueError("The selected directory is hidden")
-        _walk(root, root, fd, files)
+        _walk(root, root, fd, files, strict)
     return sorted(files, key=lambda file: file.relative_path)
 
 
-def _walk(root, directory, fd, files):
+def _walk(root, directory, fd, files, strict):
     with os.scandir(directory if fd is None else fd) as entries:
         for entry in entries:
             name = entry.name.casefold()
@@ -67,7 +67,7 @@ def _walk(root, directory, fd, files):
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     with directory_handle(path, fd) as child_fd:
-                        _walk(root, path, child_fd, files)
+                        _walk(root, path, child_fd, files, strict)
                 elif stat.S_ISREG(info.st_mode):
                     extension = path.suffix.casefold()
                     if extension not in TEXT and extension not in SOURCE:
@@ -79,4 +79,6 @@ def _walk(root, directory, fd, files):
                                              extension, info.st_size, info.st_mtime_ns))
             except (PermissionError, FileNotFoundError, NotADirectoryError):
                 # A descendant may disappear or become inaccessible during discovery.
+                if strict:
+                    raise
                 continue
