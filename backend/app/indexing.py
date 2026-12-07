@@ -8,6 +8,7 @@ from pathlib import Path
 from .chunking import chunk_text
 from .extractors import extract_bytes
 from .filesystem import read_regular_file
+from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, SupersededRun
 from .scanner import scan_directory
 
@@ -24,7 +25,7 @@ class IndexProgress:
     error: str | None = None
 
 
-def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None):
+def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None, keywords=None):
     # Pending is already durable. Hold the generation lock until Chroma writes
     # finish so an older run cannot overwrite a newer file version.
     with catalog.write(run) as db:
@@ -37,16 +38,31 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                     raise ValueError(f"Extraction returned {extraction.status}")
                 status = extraction.status if extraction.status in ("empty", "binary") else "indexed"
             vectors.delete_file(file_id)
+            if keywords is not None:
+                keywords.delete_file(file_id, db=db)
             if status == "indexed":
-                chunks = chunk_text(file, extraction, file_id=file_id)
+                chunks = list(chunk_text(file, extraction, file_id=file_id))
+                if keywords is not None:
+                    keywords.replace_file(file_id, file, chunks, db=db)
                 vectors.upsert(embedder.embed_chunks(chunks))
         except Exception as exc:
+            if keywords is not None:
+                keywords.delete_file(file_id, db=db)
             status, error = "error", f"{type(exc).__name__}: {exc}"
         db.execute("UPDATE files SET status=?,error=? WHERE id=?", (status, error, file_id))
     return status, error
 
 
-def _index_file(file, catalog, run, embedder, vectors):
+def _backfill_keywords(file, data, catalog, run, file_id, keywords):
+    extraction = extract_bytes(file, data)
+    if extraction.status not in ("ok", "partial"):
+        return
+    chunks = list(chunk_text(file, extraction, file_id=file_id))
+    with catalog.write(run) as db:
+        keywords.replace_file(file_id, file, chunks, db=db)
+
+
+def _index_file(file, catalog, run, embedder, vectors, keywords=None, fts_file_ids=None):
     try:
         data = read_regular_file(file.path, expected_stat=(file.size_bytes, file.modified_ns))
     except OSError as exc:
@@ -55,17 +71,22 @@ def _index_file(file, catalog, run, embedder, vectors):
         return "error", error
     file_id, pending = catalog.observe(run, file, sha256(data).hexdigest())
     if not pending:
+        if keywords is not None and fts_file_ids is not None and file_id not in fts_file_ids:
+            _backfill_keywords(file, data, catalog, run, file_id, keywords)
         return "unchanged", None
-    return _publish(catalog, run, file_id, vectors, file, data, embedder)
+    return _publish(catalog, run, file_id, vectors, file, data, embedder, keywords=keywords)
 
 
 def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors, *,
                     project: str | None = None,
+                    keywords: KeywordChunkStore | None = None,
                     on_progress: Callable[[IndexProgress], None] | None = None) -> int:
     """Refresh one root, emitting snapshots before and after each file operation."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("Select an absolute directory path without '..' components")
+    if keywords is None:
+        keywords = KeywordChunkStore(catalog.database)
     run = catalog.start(root, project=project)
     progress = IndexProgress(run[0], "scanning")
 
@@ -83,17 +104,22 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
         report()
         discovered = scan_directory(root, strict=True)
         paths = {file.relative_path for file in discovered}
-        removed = [row for row in catalog.files(run[0])
+        existing_rows = catalog.files(run[0])
+        indexed_ids = {row["id"] for row in existing_rows if row["status"] == "indexed"}
+        fts_file_ids = keywords.file_ids() & indexed_ids
+        removed = [row for row in existing_rows
                    if row["status"] != "removed" and Path(row["relative_path"]) not in paths]
         report(stage="indexing", total=len(discovered) + len(removed))
         for file in discovered:
             report(path=file.relative_path, outcome=None, error=None)
-            finished_file(*_index_file(file, catalog, run, embedder, vectors))
+            finished_file(*_index_file(
+                file, catalog, run, embedder, vectors, keywords=keywords, fts_file_ids=fts_file_ids
+            ))
         for row in removed:
             report(stage="removing", path=Path(row["relative_path"]), outcome=None, error=None)
             with catalog.write(run) as db:
                 db.execute("UPDATE files SET status='pending',error=NULL WHERE id=?", (row["id"],))
-            finished_file(*_publish(catalog, run, row["id"], vectors))
+            finished_file(*_publish(catalog, run, row["id"], vectors, keywords=keywords))
     except SupersededRun:
         report(stage="superseded", outcome=None, error="A newer scan owns this directory")
         raise

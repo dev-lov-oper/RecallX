@@ -85,3 +85,9 @@ class PipelineTest(TestCase):
             file_results = grouped.json()["results"]
             self.assertEqual(file_results[0]["file_id"], note_id)
             self.assertEqual(file_results[0]["matched_chunks"], 2)
+            kw = client.post("/search/keyword", json={"query": "square"})
+            self.assertEqual(kw.status_code, 200)
+            self.assertEqual(Path(kw.json()["results"][0]["relative_path"]), Path("src/math.py"))
+            kw_files = client.get("/search/keyword/files", params={"query": "notes.md"})
+            self.assertEqual(kw_files.status_code, 200)
+            self.assertEqual(kw_files.json()["results"][0]["file_id"], note_id)

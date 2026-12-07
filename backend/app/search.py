@@ -10,6 +10,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator, model_validator
 
 from .embeddings import TextEmbedder
+from .keyword_store import KeywordChunkStore, KeywordHit
 from .metadata import MetadataStore
 from .ranking import RankingConfig, RankingStrategy, group_by_file, rank_chunks
 from .scanner import SOURCE, TEXT
@@ -392,39 +393,88 @@ def _row_project(row) -> str:
     return explicit or Path(row["root_path"]).name or row["root_path"]
 
 
-def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
-    chunk = hit.chunk
-    contextual = generate_snippet(chunk.text, query, base_char=chunk.start_char, config=snippet_config)
+def _build_search_result(
+    *,
+    file_id: str,
+    directory_id: int,
+    project: str,
+    path: str,
+    relative_path: str,
+    kind: str,
+    extension: str,
+    modified_ns: int,
+    chunk_number: int,
+    start_char: int,
+    end_char: int,
+    text: str,
+    score: float,
+    query: str,
+    snippet_config: SnippetConfig,
+) -> SearchResult:
+    contextual = generate_snippet(text, query, base_char=start_char, config=snippet_config)
     return SearchResult(
-        file_id=row["id"], directory_id=row["directory_id"],
-        project=_row_project(row),
-        path=str(Path(row["root_path"]) / row["relative_path"]),
-        relative_path=row["relative_path"], kind=chunk.file.kind,
-        extension=chunk.file.extension, modified_ns=row["modified_ns"],
-        chunk_number=chunk.chunk_number, start_char=chunk.start_char,
-        end_char=chunk.end_char, snippet=contextual.text,
+        file_id=file_id,
+        directory_id=directory_id,
+        project=project,
+        path=path,
+        relative_path=relative_path,
+        kind=kind,
+        extension=extension,
+        modified_ns=modified_ns,
+        chunk_number=chunk_number,
+        start_char=start_char,
+        end_char=end_char,
+        snippet=contextual.text,
         highlighted_snippet=contextual.highlighted_text,
         highlights=[HighlightSpan(start=h.start, end=h.end, text=h.text) for h in contextual.highlights],
         snippet_start_char=contextual.start_char,
         snippet_end_char=contextual.end_char,
-        score=1.0 - hit.distance,
+        score=score,
     )
 
 
-def _below_min_score(hits: list, min_score: float | None) -> bool:
-    if min_score is None or not hits:
-        return False
-    sorted_by_distance = all(hits[i].distance <= hits[i + 1].distance for i in range(len(hits) - 1))
-    return sorted_by_distance and (1.0 - hits[-1].distance) < min_score
+def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
+    chunk = hit.chunk
+    return _build_search_result(
+        file_id=row["id"],
+        directory_id=row["directory_id"],
+        project=_row_project(row),
+        path=str(Path(row["root_path"]) / row["relative_path"]),
+        relative_path=row["relative_path"],
+        kind=chunk.file.kind,
+        extension=chunk.file.extension,
+        modified_ns=row["modified_ns"],
+        chunk_number=chunk.chunk_number,
+        start_char=chunk.start_char,
+        end_char=chunk.end_char,
+        text=chunk.text,
+        score=1.0 - hit.distance,
+        query=query,
+        snippet_config=snippet_config,
+    )
 
 
-def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
-                            catalog: MetadataStore, vectors: TextChunkStore, *,
-                            config: RankingConfig, snippet_config: SnippetConfig,
-                            for_files: bool) -> list:
-    count = vectors.count()
-    if not count:
-        return []
+def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetConfig) -> SearchResult:
+    return _build_search_result(
+        file_id=hit.file_id,
+        directory_id=hit.directory_id,
+        project=hit.project,
+        path=str(Path(hit.root_path) / hit.relative_path),
+        relative_path=hit.relative_path,
+        kind=hit.kind,
+        extension=hit.extension,
+        modified_ns=hit.modified_ns,
+        chunk_number=hit.chunk_number,
+        start_char=hit.start_char,
+        end_char=hit.end_char,
+        text=hit.text,
+        score=hit.score,
+        query=query,
+        snippet_config=snippet_config,
+    )
+
+
+def _resolve_filters(request: SearchRequest, catalog: MetadataStore) -> tuple[bool, dict]:
     projects = _normalize_projects(request.project)
     directories = _normalize_directories(request.directory)
     file_types = _normalize_file_types(request.file_type)
@@ -436,10 +486,51 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
     if projects is not None or directories is not None:
         file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
         if not file_ids:
-            return []
-    where = _build_chroma_where(
-        file_ids, file_types, extensions, categories, modified_after_ns, modified_before_ns
+            return True, {}
+    return False, {
+        "file_ids": file_ids,
+        "file_types": file_types,
+        "extensions": extensions,
+        "categories": categories,
+        "modified_after_ns": modified_after_ns,
+        "modified_before_ns": modified_before_ns,
+    }
+
+
+def _below_min_score(hits: list, min_score: float | None) -> bool:
+    if min_score is None or not hits:
+        return False
+    sorted_by_distance = all(hits[i].distance <= hits[i + 1].distance for i in range(len(hits) - 1))
+    return sorted_by_distance and (1.0 - hits[-1].distance) < min_score
+
+
+def _rank_batch(raw_results: list, config: RankingConfig, *, for_files: bool, group_files: bool) -> list:
+    if for_files:
+        return group_by_file(raw_results, config)
+    return rank_chunks(raw_results, config, group_files=group_files)
+
+
+def _should_stop_batch(ranked: list, *, needed: int, need_file_pool: bool,
+                       config: RankingConfig, fetch_limit: int, count: int,
+                       hits_count: int, min_score_cutoff: bool) -> bool:
+    enough = (
+        len(ranked) >= needed
+        and not (need_file_pool and config.strategy != "max" and fetch_limit < count and hits_count == fetch_limit)
     )
+    return enough or fetch_limit >= count or hits_count < fetch_limit or min_score_cutoff
+
+
+def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
+                            catalog: MetadataStore, vectors: TextChunkStore, *,
+                            config: RankingConfig, snippet_config: SnippetConfig,
+                            for_files: bool) -> list:
+    count = vectors.count()
+    if not count:
+        return []
+    early_empty, filter_args = _resolve_filters(request, catalog)
+    if early_empty:
+        return []
+    where = _build_chroma_where(**filter_args)
     vector = get_encoder().embed_query(request.query)
     needed = request.offset + request.limit + 1
     need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
@@ -456,15 +547,12 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
             if (row := files.get(hit.chunk.file_id)) is not None
             and hit.chunk.file.modified_ns == row["modified_ns"]
         ]
-        if for_files:
-            ranked = group_by_file(raw_results, config)
-        else:
-            ranked = rank_chunks(raw_results, config, group_files=request.group_by_file)
-        enough = (
-            len(ranked) >= needed
-            and not (need_file_pool and config.strategy != "max" and candidates < count and len(hits) == candidates)
-        )
-        if enough or candidates >= count or len(hits) < candidates or _below_min_score(hits, config.min_score):
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=request.group_by_file)
+        if _should_stop_batch(
+            ranked, needed=needed, need_file_pool=need_file_pool, config=config,
+            fetch_limit=candidates, count=count, hits_count=len(hits),
+            min_score_cutoff=_below_min_score(hits, config.min_score),
+        ):
             return ranked
         # Stale, duplicate, or same-file chunks can occupy the nearest-neighbor slots.
         candidates = min(2 * candidates, count)
@@ -534,6 +622,62 @@ def search_paginated(request: SearchRequest, get_encoder: Callable[[], TextEmbed
     )
     page, has_more = _paginate(ranked, request)
     return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def _collect_keyword_results(request: SearchRequest, catalog: MetadataStore,
+                             keywords: KeywordChunkStore, *, config: RankingConfig,
+                             snippet_config: SnippetConfig, for_files: bool) -> list:
+    count = keywords.count()
+    if not count:
+        return []
+    early_empty, filter_args = _resolve_filters(request, catalog)
+    if early_empty:
+        return []
+    needed = request.offset + request.limit + 1
+    need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
+    fetch_limit = min(max(needed * 4, 50) if need_file_pool else needed, count)
+    while True:
+        hits = keywords.search(request.query, limit=fetch_limit, **filter_args)
+        raw_results = [_keyword_hit_to_result(hit, request.query, snippet_config) for hit in hits]
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=request.group_by_file)
+        below_min = bool(hits and config.min_score is not None and hits[-1].score < config.min_score)
+        if _should_stop_batch(
+            ranked, needed=needed, need_file_pool=need_file_pool, config=config,
+            fetch_limit=fetch_limit, count=count, hits_count=len(hits), min_score_cutoff=below_min,
+        ):
+            return ranked
+        fetch_limit = min(2 * fetch_limit, count)
+
+
+def keyword_search(request: SearchRequest, catalog: MetadataStore, keywords: KeywordChunkStore, *,
+                   ranking: RankingConfig | None = None,
+                   snippet: SnippetConfig | None = None) -> PaginatedSearchResponse:
+    """Execute exact SQLite FTS5 keyword search independently of vector retrieval."""
+    config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    ranked = _collect_keyword_results(
+        request, catalog, keywords, config=config, snippet_config=snippet_config, for_files=False
+    )
+    page, has_more = _paginate(ranked, request)
+    return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def keyword_search_files(request: SearchRequest, catalog: MetadataStore, keywords: KeywordChunkStore, *,
+                         ranking: RankingConfig | None = None,
+                         snippet: SnippetConfig | None = None) -> FileSearchResponse:
+    """Execute exact SQLite FTS5 keyword search grouped and prioritized by file."""
+    config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    groups = _collect_keyword_results(
+        request, catalog, keywords, config=config, snippet_config=snippet_config, for_files=True
+    )
+    page, has_more = _paginate(groups, request)
+    return FileSearchResponse(
+        results=[_to_file_result(group) for group in page],
+        limit=request.limit,
+        offset=request.offset,
+        has_more=has_more,
+    )
 
 
 def search_files(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],

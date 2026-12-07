@@ -10,6 +10,7 @@ from pydantic import BaseModel, StrictStr, ValidationError, field_validator
 
 from .embeddings import TextEmbedder
 from .indexing import index_directory
+from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, normalize_project_name
 from .search import (
     FileSearchResponse,
@@ -19,6 +20,8 @@ from .search import (
     ProjectsResponse,
     SearchRequest,
     SearchResponse,
+    keyword_search,
+    keyword_search_files,
     search,
     search_files,
     search_paginated,
@@ -136,6 +139,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         directory = Path(data_dir or os.environ.get("RECALLX_DATA_DIR") or "data")
         catalog = MetadataStore(directory / "catalog.sqlite3")
+        keywords = KeywordChunkStore(directory / "catalog.sqlite3")
         embedder = None
         lock = Lock()
 
@@ -151,6 +155,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
 
         with closing(TextChunkStore(directory / "chroma")) as vectors:
             app.state.search_resources = (get_encoder, catalog, vectors)
+            app.state.keyword_store = keywords
             yield
 
     app = FastAPI(title="RecallX API", lifespan=lifespan)
@@ -160,6 +165,12 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         if state is None:
             raise HTTPException(503, "RecallX search service is not initialized.")
         return state
+
+    def keyword_store() -> KeywordChunkStore:
+        store = getattr(app.state, "keyword_store", None)
+        if store is None:
+            raise HTTPException(503, "RecallX keyword search service is not initialized.")
+        return store
 
     @app.get("/health")
     def health() -> HealthResponse:
@@ -201,7 +212,7 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
             try:
                 directory_id = index_directory(
                     target, catalog, get_encoder(), vectors,
-                    project=request.project, on_progress=track,
+                    project=request.project, keywords=keyword_store(), on_progress=track,
                 )
             except (ValueError, NotADirectoryError, PermissionError) as exc:
                 raise HTTPException(422, str(exc)) from exc
@@ -267,6 +278,67 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
             min_score, ranking_strategy, snippet_length,
         )
         return _run_backend(lambda: search_files(request, *resources()))
+
+    @app.post("/search/keyword")
+    def search_keyword_chunks(request: SearchRequest) -> PaginatedSearchResponse:
+        _, catalog, _ = resources()
+        return _run_backend(lambda: keyword_search(request, catalog, keyword_store()))
+
+    @app.get("/search/keyword")
+    def search_keyword_chunks_get(
+        query: str = Query(...),
+        limit: int = Query(default=5),
+        offset: int = Query(default=0),
+        project: list[str] | None = Query(default=None),
+        file_type: list[str] | None = Query(default=None),
+        extension: list[str] | None = Query(default=None),
+        category: list[str] | None = Query(default=None),
+        directory: list[str] | None = Query(default=None),
+        modified_after: str | None = Query(default=None),
+        modified_before: str | None = Query(default=None),
+        group_by_file: bool = Query(default=False),
+        max_chunks_per_file: int | None = Query(default=None),
+        min_score: float | None = Query(default=None),
+        ranking_strategy: str | None = Query(default=None),
+        snippet_length: int = Query(default=320),
+    ) -> PaginatedSearchResponse:
+        request = _build_query_request(
+            query, limit, offset, project, file_type, extension, category, directory,
+            modified_after, modified_before, group_by_file, max_chunks_per_file,
+            min_score, ranking_strategy, snippet_length,
+        )
+        _, catalog, _ = resources()
+        return _run_backend(lambda: keyword_search(request, catalog, keyword_store()))
+
+    @app.post("/search/keyword/files")
+    def search_keyword_files(request: SearchRequest) -> FileSearchResponse:
+        _, catalog, _ = resources()
+        return _run_backend(lambda: keyword_search_files(request, catalog, keyword_store()))
+
+    @app.get("/search/keyword/files")
+    def search_keyword_files_get(
+        query: str = Query(...),
+        limit: int = Query(default=5),
+        offset: int = Query(default=0),
+        project: list[str] | None = Query(default=None),
+        file_type: list[str] | None = Query(default=None),
+        extension: list[str] | None = Query(default=None),
+        category: list[str] | None = Query(default=None),
+        directory: list[str] | None = Query(default=None),
+        modified_after: str | None = Query(default=None),
+        modified_before: str | None = Query(default=None),
+        max_chunks_per_file: int | None = Query(default=None),
+        min_score: float | None = Query(default=None),
+        ranking_strategy: str | None = Query(default=None),
+        snippet_length: int = Query(default=320),
+    ) -> FileSearchResponse:
+        request = _build_query_request(
+            query, limit, offset, project, file_type, extension, category, directory,
+            modified_after, modified_before, True, max_chunks_per_file,
+            min_score, ranking_strategy, snippet_length,
+        )
+        _, catalog, _ = resources()
+        return _run_backend(lambda: keyword_search_files(request, catalog, keyword_store()))
 
     return app
 

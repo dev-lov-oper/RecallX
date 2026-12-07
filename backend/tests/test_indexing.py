@@ -148,3 +148,40 @@ class IndexingTest(TestCase):
         self.scan()
         self.assertIsNone(self.vectors.get(row["id"], 1))
         self.assertEqual(self.catalog.get_file(row["id"])["status"], "removed")
+
+    def test_indexing_syncs_and_removes_fts5_keyword_entries(self):
+        from backend.app.keyword_store import KeywordChunkStore
+
+        keywords = KeywordChunkStore(self.database)
+        self.file.write_text("def calculate_checksum(): return 'sha256'\n", encoding="utf-8")
+        directory_id = self.scan()
+        row, = self.catalog.files(directory_id)
+        hits = keywords.search("calculate_checksum")
+        self.assertEqual([h.file_id for h in hits], [row["id"]])
+        self.assertEqual(keywords.search("notes.md")[0].file_id, row["id"])
+
+        self.file.write_text("def updated_signature(): return True\n", encoding="utf-8")
+        self.scan()
+        self.assertEqual(keywords.search("calculate_checksum"), [])
+        self.assertEqual([h.file_id for h in keywords.search("updated_signature")], [row["id"]])
+
+        self.file.unlink()
+        self.scan()
+        self.assertEqual(keywords.search("updated_signature"), [])
+
+    def test_unchanged_pre_fts_file_is_backfilled_without_reembedding(self):
+        from backend.app.keyword_store import KeywordChunkStore
+
+        self.file.write_text("def legacy_symbol(): return 1\n", encoding="utf-8")
+        directory_id = self.scan()
+        row, = self.catalog.files(directory_id)
+        keywords = KeywordChunkStore(self.database)
+        keywords.delete_file(row["id"])
+        self.assertEqual(keywords.search("legacy_symbol"), [])
+
+        self.vectors.upsert.reset_mock()
+        self.embedder.embed_chunks.reset_mock()
+        self.scan()
+        self.vectors.upsert.assert_not_called()
+        self.embedder.embed_chunks.assert_not_called()
+        self.assertEqual([h.file_id for h in keywords.search("legacy_symbol")], [row["id"]])

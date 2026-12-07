@@ -406,6 +406,78 @@ class SearchTest(TestCase):
                     self.assertEqual([(h["project"], h["directory_id"]) for h in personal_only],
                                      [("PersonalAPI", p2["directory_id"])])
 
+    def test_keyword_search_endpoints_are_separate_from_vector_retrieval(self):
+        from backend.app.indexing import index_directory
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data = base / "data"
+            proj_a = base / "BackendApp"
+            proj_b = base / "NotesApp"
+            (proj_a / "services").mkdir(parents=True)
+            (proj_b / "guides").mkdir(parents=True)
+            (proj_a / "services" / "token_service.py").write_text(
+                "def refresh_oauth_token(client_id):\n    return f'utf-8:{client_id}'\n"
+            )
+            (proj_a / "services" / "helper.py").write_text(
+                "def refresh_helper():\n    return 'oauth helper'\n"
+            )
+            (proj_b / "guides" / "oauth.md").write_text(
+                "Refresh oauth token documentation for BackendApp.\n"
+            )
+
+            catalog = MetadataStore(data / "catalog.sqlite3")
+            dummy_embedder = Mock()
+            dummy_embedder.embed_chunks.side_effect = lambda chunks: [
+                EmbeddedChunk(chunk, _vec(0, idx + 1, 0.05))
+                for idx, chunk in enumerate(chunks)
+            ]
+            with closing(TextChunkStore(data / "chroma")) as vectors:
+                index_directory(proj_a, catalog, dummy_embedder, vectors, project="BackendApp")
+                index_directory(proj_b, catalog, dummy_embedder, vectors, project="NotesApp")
+
+            # Keyword endpoints must succeed even when the embedding model is unavailable and Chroma is unused.
+            with patch("backend.app.main.TextEmbedder", side_effect=OSError("no model")), \
+                 patch.object(TextChunkStore, "search", side_effect=AssertionError("vector search called")):
+                with TestClient(create_app(data)) as client:
+                    exact = client.post("/search/keyword", json={"query": "refresh_oauth_token"}).json()
+                    self.assertFalse(exact["has_more"])
+                    self.assertEqual(len(exact["results"]), 1)
+                    hit = exact["results"][0]
+                    self.assertEqual(hit["project"], "BackendApp")
+                    self.assertEqual(Path(hit["relative_path"]), Path("services/token_service.py"))
+                    self.assertIn("<mark>refresh_oauth_token</mark>", hit["highlighted_snippet"])
+
+                    # Filename search via GET /search/keyword with metadata filters.
+                    by_name = client.get(
+                        "/search/keyword",
+                        params={"query": "oauth.md", "category": "text", "project": "NotesApp"},
+                    ).json()
+                    self.assertEqual(len(by_name["results"]), 1)
+                    self.assertEqual(by_name["results"][0]["project"], "NotesApp")
+
+                    # File-grouped keyword search with pagination.
+                    grouped = client.post(
+                        "/search/keyword/files",
+                        json={"query": "oauth", "limit": 1, "offset": 0},
+                    ).json()
+                    self.assertTrue(grouped["has_more"])
+                    self.assertEqual(len(grouped["results"]), 1)
+
+                    page2 = client.get(
+                        "/search/keyword/files",
+                        params={"query": "oauth", "limit": 1, "offset": 1},
+                    ).json()
+                    self.assertEqual(len(page2["results"]), 1)
+                    self.assertNotEqual(page2["results"][0]["file_id"], grouped["results"][0]["file_id"])
+
+                    # Invalid inputs still return 422.
+                    self.assertEqual(client.post("/search/keyword", json={"query": "  "}).status_code, 422)
+                    self.assertEqual(
+                        client.get("/search/keyword", params={"query": "oauth", "extension": ".exe"}).status_code,
+                        422,
+                    )
+
     def test_extension_category_and_modification_date_filters_with_chromadb(self):
         from datetime import datetime, timezone
 

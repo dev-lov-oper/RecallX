@@ -50,8 +50,12 @@ absolute path), `category` (`text` or `source`), `extension` (e.g., `.py` or
 omitting filters searches across all indexed projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
 group matching chunks per file, and rank files using configurable scoring
 (`ranking_strategy`: `boosted_max`, `max`, or `average`; `min_score`; and
-`max_chunks_per_file`). `GET /projects` lists indexed projects and file counts, and
-`GET /health` reports service readiness. An empty index returns an empty array.
+`max_chunks_per_file`). Use `POST /search/keyword`, `GET /search/keyword`,
+`POST /search/keyword/files`, or `GET /search/keyword/files` for exact SQLite FTS5
+keyword search across identifiers, function names, filenames, and technical terms
+without invoking vector search or embeddings. `GET /projects` lists indexed
+projects and file counts, and `GET /health` reports service readiness. An empty
+index returns an empty array.
 Search uses the cached indexing model and checks file eligibility in SQLite.
 
 ## Text embeddings
