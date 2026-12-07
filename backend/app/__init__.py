@@ -1,0 +1,1 @@
+"""RecallX FastAPI application package."""
