@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr, StringConstraints,
 from typing import Annotated, Literal
 
 from .embeddings import TextEmbedder
+from .files import CatalogFileNotFoundError, UnsafeFilePathError, get_file_metadata, get_file_preview
 from .history import DuplicateQueryNameError, SearchHistoryStore, SearchMode
 from .indexing import index_directory
 from .keyword_store import KeywordChunkStore
@@ -24,6 +25,7 @@ from .search import (
     ProjectsResponse,
     SearchRequest,
     SearchResponse,
+    HighlightSpan,
     _normalize_projects,
     hybrid_search,
     hybrid_search_files,
@@ -199,6 +201,49 @@ class SuggestionResponse(BaseModel):
 
 class SuggestionsListResponse(BaseModel):
     suggestions: list[SuggestionResponse]
+
+
+class FileMetadataResponse(BaseModel):
+    file_id: str
+    directory_id: int
+    project: str
+    path: str
+    relative_path: str
+    file_name: str
+    file_uri: str
+    kind: str
+    extension: str
+    size_bytes: int
+    modified_ns: int
+    sha256: str | None = None
+    status: str
+    exists_on_disk: bool
+
+
+class FilePreviewResponse(BaseModel):
+    file_id: str
+    directory_id: int
+    project: str
+    path: str
+    relative_path: str
+    file_name: str
+    kind: str
+    extension: str
+    modified_ns: int
+    chunk_number: int | None = None
+    start_char: int
+    end_char: int
+    start_line: int
+    end_line: int
+    target_line: int
+    total_chars: int
+    total_lines: int
+    truncated_before: bool
+    truncated_after: bool
+    stale: bool
+    content: str
+    highlighted_content: str
+    highlights: list[HighlightSpan]
 
 
 def _row_to_project_info(row: sqlite3.Row) -> ProjectInfo:
@@ -539,6 +584,55 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
             return SuggestionsListResponse(
                 suggestions=[SuggestionResponse(**asdict(item)) for item in items]
             )
+
+        return _run_backend(load)
+
+    @app.get("/files/{file_id}")
+    def read_file_metadata(file_id: str) -> FileMetadataResponse:
+        _, catalog, _ = resources()
+
+        def load():
+            try:
+                meta = get_file_metadata(catalog, file_id)
+            except CatalogFileNotFoundError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except (UnsafeFilePathError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return FileMetadataResponse(**asdict(meta))
+
+        return _run_backend(load)
+
+    @app.get("/files/{file_id}/preview")
+    def read_file_preview(
+        file_id: str,
+        chunk_number: int | None = Query(default=None, ge=1),
+        start_char: int | None = Query(default=None, ge=0),
+        end_char: int | None = Query(default=None, ge=0),
+        query: str | None = Query(default=None),
+        max_chars: int = Query(default=1500, ge=100, le=8000),
+        context_chars: int = Query(default=400, ge=0, le=4000),
+    ) -> FilePreviewResponse:
+        _, catalog, _ = resources()
+
+        def load():
+            try:
+                preview = get_file_preview(
+                    catalog,
+                    file_id,
+                    chunk_number=chunk_number,
+                    start_char=start_char,
+                    end_char=end_char,
+                    query=query,
+                    max_chars=max_chars,
+                    context_chars=context_chars,
+                )
+            except CatalogFileNotFoundError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except (UnsafeFilePathError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            data = asdict(preview)
+            data["highlights"] = [HighlightSpan(**h) for h in data["highlights"]]
+            return FilePreviewResponse(**data)
 
         return _run_backend(load)
 

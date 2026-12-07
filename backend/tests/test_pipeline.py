@@ -100,3 +100,10 @@ class PipelineTest(TestCase):
             hybrid_sym = client.get("/search/hybrid/files", params={"query": "square"})
             self.assertEqual(hybrid_sym.status_code, 200)
             self.assertEqual(Path(hybrid_sym.json()["results"][0]["relative_path"]), Path("src/math.py"))
+            math_id = hybrid_sym.json()["results"][0]["file_id"]
+            math_meta = client.get(f"/files/{math_id}")
+            self.assertEqual(math_meta.status_code, 200)
+            self.assertEqual(math_meta.json()["path"], str(root / "src" / "math.py"))
+            math_preview = client.get(f"/files/{math_id}/preview", params={"query": "square"})
+            self.assertEqual(math_preview.status_code, 200)
+            self.assertIn("<mark>square</mark>", math_preview.json()["highlighted_content"])

@@ -144,7 +144,7 @@ class MetadataStore:
         """Look up a Chroma hit's current indexing state and selected root."""
         with closing(self._connect()) as db:
             return db.execute("""
-                SELECT files.*, directories.path AS root_path
+                SELECT files.*, directories.path AS root_path, directories.project AS project_name
                 FROM files JOIN directories ON directories.id=files.directory_id
                 WHERE files.id=?
             """, (file_id,)).fetchone()

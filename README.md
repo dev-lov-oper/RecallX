@@ -61,7 +61,10 @@ searches are stored locally in SQLite: use `GET /history`, `POST /history/{id}/r
 `DELETE /history/{id}`, and `DELETE /history` to inspect, re-run, or clear recent
 history; `POST /queries`, `GET /queries`, `POST /queries/{id}/run`, and
 `DELETE /queries/{id}` to manage named reusable queries; and `GET /suggestions`
-for prefix-based query, filename, and identifier suggestions. `GET /projects` lists indexed projects and file counts, and `GET /health` reports
+for prefix-based query, filename, and identifier suggestions. Use
+`GET /files/{file_id}` and `GET /files/{file_id}/preview` to retrieve validated
+original file metadata, `file_uri`, line numbers, and bounded content previews
+for indexed files without exposing arbitrary filesystem access. `GET /projects` lists indexed projects and file counts, and `GET /health` reports
 service readiness. An empty index returns an empty array.
 Search uses the cached indexing model and checks file eligibility in SQLite.
 

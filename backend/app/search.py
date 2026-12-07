@@ -10,6 +10,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator, model_validator
 
 from .embeddings import TextEmbedder
+from .files import UnsafeFilePathError, resolve_catalog_path
 from .keyword_store import KeywordChunkStore, KeywordHit
 from .metadata import MetadataStore
 from .ranking import (
@@ -449,11 +450,12 @@ def _build_search_result(
 
 def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
     chunk = hit.chunk
+    safe_path = resolve_catalog_path(row["root_path"], row["relative_path"], require_absolute_root=False)
     return _build_search_result(
         file_id=row["id"],
         directory_id=row["directory_id"],
         project=_row_project(row),
-        path=str(Path(row["root_path"]) / row["relative_path"]),
+        path=str(safe_path),
         relative_path=row["relative_path"],
         kind=chunk.file.kind,
         extension=chunk.file.extension,
@@ -469,11 +471,12 @@ def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> Searc
 
 
 def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetConfig) -> SearchResult:
+    safe_path = resolve_catalog_path(hit.root_path, hit.relative_path, require_absolute_root=False)
     return _build_search_result(
         file_id=hit.file_id,
         directory_id=hit.directory_id,
         project=hit.project,
-        path=str(Path(hit.root_path) / hit.relative_path),
+        path=str(safe_path),
         relative_path=hit.relative_path,
         kind=hit.kind,
         extension=hit.extension,
@@ -558,12 +561,15 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
             vector, limit=candidates, where=where
         )
         files = catalog.indexed_files(hit.chunk.file_id for hit in hits) if hits else {}
-        raw_results = [
-            _hit_to_result(hit, row, request.query, snippet_config)
-            for hit in hits
-            if (row := files.get(hit.chunk.file_id)) is not None
-            and hit.chunk.file.modified_ns == row["modified_ns"]
-        ]
+        raw_results = []
+        for hit in hits:
+            row = files.get(hit.chunk.file_id)
+            if row is None or hit.chunk.file.modified_ns != row["modified_ns"]:
+                continue
+            try:
+                raw_results.append(_hit_to_result(hit, row, request.query, snippet_config))
+            except UnsafeFilePathError:
+                continue
         group_files = False if needed_override is not None else request.group_by_file
         ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
         if _should_stop_batch(
@@ -660,7 +666,12 @@ def _collect_keyword_results(request: SearchRequest, catalog: MetadataStore,
     fetch_limit = min(max(needed * 4, 50) if need_file_pool else needed, count)
     while True:
         hits = keywords.search(request.query, limit=fetch_limit, **filter_args)
-        raw_results = [_keyword_hit_to_result(hit, request.query, snippet_config) for hit in hits]
+        raw_results = []
+        for hit in hits:
+            try:
+                raw_results.append(_keyword_hit_to_result(hit, request.query, snippet_config))
+            except UnsafeFilePathError:
+                continue
         group_files = False if needed_override is not None else request.group_by_file
         ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
         below_min = bool(hits and config.min_score is not None and hits[-1].score < config.min_score)
