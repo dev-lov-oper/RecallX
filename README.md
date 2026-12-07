@@ -7,9 +7,11 @@ From the project root, use the backend virtual environment to index a selected d
 This example uses PowerShell.
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --data-dir ".\data"
+.\.venv\Scripts\python.exe -m backend.index "C:\Projects\MyNotes" --project "MyNotes" --data-dir ".\data"
 ```
 
+Pass multiple directories to index several projects in one run, or call `POST /projects/index`
+with `{"path": "C:\\Projects\\MyNotes", "project": "MyNotes"}` via the API.
 Add `--offline` to use the cached embedding model. Reuse the same data directory
 for incremental indexing. Progress shows completed and total file operations,
 the current relative path, and its outcome. The total includes removal of stale
@@ -41,13 +43,29 @@ file and directory IDs, file kind and extension, modification time in nanosecond
 chunk number, and the full chunk's character offsets. Multiple chunks can match from one file. `limit` defaults to 5
 (1–100) and `offset` defaults to 0 for pagination (`GET /search` also returns
 `limit`, `offset`, and `has_more`). Optional filters restrict search by `project`
-(directory ID, project folder name, or root path), `file_type` (`text`, `source`,
-or supported extension such as `.py`), and `directory` (relative subfolder or absolute path); omitting filters searches across all indexed
-projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
+(directory ID, project name, or root path), `directory` (relative subfolder or
+absolute path), `category` (`text` or `source`), `extension` (e.g., `.py` or
+`md`), `file_type` (combined kind/extension), and `modified_after` /
+`modified_before` (ISO-8601 date/datetime strings or nanosecond timestamps);
+omitting filters searches across all indexed projects. Use `POST /search/files` or `GET /search/files` to deduplicate snippets,
 group matching chunks per file, and rank files using configurable scoring
 (`ranking_strategy`: `boosted_max`, `max`, or `average`; `min_score`; and
-`max_chunks_per_file`). `GET /projects` lists indexed projects and file counts, and
-`GET /health` reports service readiness. An empty index returns an empty array.
+`max_chunks_per_file`). Use `POST /search/keyword`, `GET /search/keyword`,
+`POST /search/keyword/files`, or `GET /search/keyword/files` for exact SQLite FTS5
+keyword search across identifiers, function names, filenames, and technical terms
+without invoking vector search or embeddings. Use `POST /search/hybrid`,
+`GET /search/hybrid`, `POST /search/hybrid/files`, or `GET /search/hybrid/files`
+to combine semantic and keyword retrieval using `fusion_strategy` (`rrf` or
+`weighted_score`), `rrf_k`, `semantic_weight`, and `keyword_weight`. Completed
+searches are stored locally in SQLite: use `GET /history`, `POST /history/{id}/run`,
+`DELETE /history/{id}`, and `DELETE /history` to inspect, re-run, or clear recent
+history; `POST /queries`, `GET /queries`, `POST /queries/{id}/run`, and
+`DELETE /queries/{id}` to manage named reusable queries; and `GET /suggestions`
+for prefix-based query, filename, and identifier suggestions. Use
+`GET /files/{file_id}` and `GET /files/{file_id}/preview` to retrieve validated
+original file metadata, `file_uri`, line numbers, and bounded content previews
+for indexed files without exposing arbitrary filesystem access. `GET /projects` lists indexed projects and file counts, and `GET /health` reports
+service readiness. An empty index returns an empty array.
 Search uses the cached indexing model and checks file eligibility in SQLite.
 
 ## Text embeddings
@@ -125,3 +143,31 @@ skip embedding. Changed files replace their chunks under the same ID. A complete
 scan removes vectors for files no longer discovered and retains their catalog rows.
 Failed and interrupted writes are retried on the next scan. A directory-level
 discovery error is recorded and raised before any missing-file reconciliation.
+
+## Search Evaluation
+
+Run the 40-query multi-project evaluation suite (`semantic`, `keyword`, `code`, and
+`filtered` queries across three indexed projects) with cached MiniLM weights:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.evaluate
+```
+
+### Measured Results
+
+Adding sub-token extraction (`symbols` column in FTS5 with lower BM25 weight `0.5`
+and CamelCase phrase matching in `build_fts_query`) resolved partial identifier and
+filename-stem misses (`StripeSignature`, `Prorated`, `backup`) while preserving
+exact `snake_case` identifier matching:
+
+| Category | Queries | Precision@5 | Recall@5 | MRR | NDCG@5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `semantic` | 10 | 0.200 | 1.000 | 0.950 | 0.963 |
+| `keyword` (before -> after fix) | 13 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 | 0.769 -> 1.000 |
+| `code` | 9 | 0.748 | 1.000 | 1.000 | 1.000 |
+| `filtered` | 8 | 0.633 | 1.000 | 1.000 | 1.000 |
+| **Overall** (before -> after fix) | **40** | **0.595 -> 0.670** | **0.925 -> 1.000** | **0.912 -> 0.988** | **0.916 -> 0.991** |
+
+Note: For single-target semantic queries returning 5 results, maximum Precision@5 is
+`0.200` (`1/5`), whereas `Recall@5`, `MRR`, and `NDCG@5` measure top-5 coverage and
+ranking order.

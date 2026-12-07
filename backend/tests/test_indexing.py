@@ -117,6 +117,22 @@ class IndexingTest(TestCase):
         self.scan()
         self.assertEqual(self.catalog.get_file(row["id"])["status"], "indexed")
 
+    def test_project_naming_migration_and_reindexing(self):
+        # Simulate an older SQLite database lacking the project column.
+        legacy_db = self.root.parent / "state" / "legacy.sqlite3"
+        legacy = MetadataStore(legacy_db)
+        with legacy.write() as db:
+            db.execute("ALTER TABLE directories DROP COLUMN project")
+        migrated = MetadataStore(legacy_db)
+        directory_id = index_directory(self.root, migrated, self.embedder, self.vectors, project="WorkNotes")
+        summary, = migrated.project_summaries(directory_id)
+        self.assertEqual((summary["project"], summary["indexed_files"]), ("WorkNotes", 1))
+        # Re-indexing without an explicit project preserves the assigned project name.
+        index_directory(self.root, migrated, self.embedder, self.vectors)
+        self.assertEqual(migrated.project_summaries(directory_id)[0]["project"], "WorkNotes")
+        with self.assertRaises(ValueError):
+            index_directory(self.root, migrated, self.embedder, self.vectors, project="bad/name")
+
     @skipUnless(os.getenv("RECALLX_TEST_MODEL") == "1", "requires cached MiniLM weights")
     def test_catalog_ids_match_real_chroma_records(self):
         from backend.app.embeddings import TextEmbedder
@@ -132,3 +148,40 @@ class IndexingTest(TestCase):
         self.scan()
         self.assertIsNone(self.vectors.get(row["id"], 1))
         self.assertEqual(self.catalog.get_file(row["id"])["status"], "removed")
+
+    def test_indexing_syncs_and_removes_fts5_keyword_entries(self):
+        from backend.app.keyword_store import KeywordChunkStore
+
+        keywords = KeywordChunkStore(self.database)
+        self.file.write_text("def calculate_checksum(): return 'sha256'\n", encoding="utf-8")
+        directory_id = self.scan()
+        row, = self.catalog.files(directory_id)
+        hits = keywords.search("calculate_checksum")
+        self.assertEqual([h.file_id for h in hits], [row["id"]])
+        self.assertEqual(keywords.search("notes.md")[0].file_id, row["id"])
+
+        self.file.write_text("def updated_signature(): return True\n", encoding="utf-8")
+        self.scan()
+        self.assertEqual(keywords.search("calculate_checksum"), [])
+        self.assertEqual([h.file_id for h in keywords.search("updated_signature")], [row["id"]])
+
+        self.file.unlink()
+        self.scan()
+        self.assertEqual(keywords.search("updated_signature"), [])
+
+    def test_unchanged_pre_fts_file_is_backfilled_without_reembedding(self):
+        from backend.app.keyword_store import KeywordChunkStore
+
+        self.file.write_text("def legacy_symbol(): return 1\n", encoding="utf-8")
+        directory_id = self.scan()
+        row, = self.catalog.files(directory_id)
+        keywords = KeywordChunkStore(self.database)
+        keywords.delete_file(row["id"])
+        self.assertEqual(keywords.search("legacy_symbol"), [])
+
+        self.vectors.upsert.reset_mock()
+        self.embedder.embed_chunks.reset_mock()
+        self.scan()
+        self.vectors.upsert.assert_not_called()
+        self.embedder.embed_chunks.assert_not_called()
+        self.assertEqual([h.file_id for h in keywords.search("legacy_symbol")], [row["id"]])

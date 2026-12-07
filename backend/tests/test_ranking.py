@@ -2,8 +2,10 @@ from dataclasses import dataclass
 from unittest import TestCase
 
 from backend.app.ranking import (
+    HybridConfig,
     RankingConfig,
     deduplicate_results,
+    fuse_results,
     group_by_file,
     rank_chunks,
     score_file,
@@ -76,3 +78,34 @@ class RankingTest(TestCase):
             [("rich_file", 1), ("rich_file", 2), ("rich_file", 3), ("single_hit", 1)],
         )
         self.assertEqual(score_file([0.99, 0.98], RankingConfig(strategy="boosted_max")) > 0.99, True)
+
+    def test_hybrid_config_and_rrf_weighted_fusion(self):
+        for kwargs in (
+            {"strategy": "unknown"},
+            {"rrf_k": 0},
+            {"rrf_k": True},
+            {"semantic_weight": -0.1},
+            {"keyword_weight": True},
+            {"semantic_weight": 0.0, "keyword_weight": 0.0},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                HybridConfig(**kwargs)
+
+        sem = [
+            _Item("sem_only", 1, "semantic top", 0.92),
+            _Item("overlap", 1, "dual match", 0.85),
+        ]
+        kw = [
+            _Item("overlap", 1, "dual match", 0.80),
+            _Item("kw_only", 1, "keyword second", 0.70),
+        ]
+        rrf = fuse_results(sem, kw, HybridConfig(strategy="rrf", rrf_k=60))
+        self.assertEqual([(r.file_id, r.chunk_number) for r in rrf], [("overlap", 1), ("sem_only", 1), ("kw_only", 1)])
+        self.assertGreater(rrf[0].score, rrf[1].score)
+        self.assertLessEqual(rrf[0].score, 1.0)
+
+        weighted = fuse_results(
+            sem, kw, HybridConfig(strategy="weighted_score", semantic_weight=0.25, keyword_weight=0.75)
+        )
+        self.assertEqual(weighted[0].file_id, "overlap")
+        self.assertAlmostEqual(weighted[0].score, 0.25 * 0.85 + 0.75 * 0.80)

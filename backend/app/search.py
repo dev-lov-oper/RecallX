@@ -1,21 +1,35 @@
 """Rank persisted chunks with the same local encoder used during indexing."""
 
 import os
+import re
 from collections.abc import Callable
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator, model_validator
 
 from .embeddings import TextEmbedder
+from .files import UnsafeFilePathError, resolve_catalog_path
+from .keyword_store import KeywordChunkStore, KeywordHit
 from .metadata import MetadataStore
-from .ranking import RankingConfig, RankingStrategy, group_by_file, rank_chunks
+from .ranking import (
+    FusionStrategy,
+    HybridConfig,
+    RankingConfig,
+    RankingStrategy,
+    fuse_results,
+    group_by_file,
+    rank_chunks,
+)
 from .scanner import SOURCE, TEXT
 from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
 
 SUPPORTED_KINDS = ("text", "source")
 SUPPORTED_EXTENSIONS = TEXT | SOURCE
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _ensure_items(value, label: str) -> list:
@@ -101,7 +115,88 @@ def _normalize_directories(value) -> list[Path | tuple[str, ...]] | None:
     return normalized
 
 
-def _build_chroma_where(file_ids: list[str] | None, file_types: list[str] | None) -> dict | None:
+def _normalize_extensions(value) -> list[str] | None:
+    if value is None:
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in _ensure_items(value, "extension"):
+        if not isinstance(item, str):
+            raise ValueError("extension must be a string or list of strings")
+        text = item.strip().casefold()
+        if not text or "\x00" in text or "/" in text or "\\" in text or any(c.isspace() for c in text):
+            raise ValueError("extension must be a valid file extension")
+        ext = text if text.startswith(".") else f".{text}"
+        if ext not in SUPPORTED_EXTENSIONS:
+            raise ValueError(f"unsupported extension: {item!r}")
+        if ext not in seen:
+            seen.add(ext)
+            normalized.append(ext)
+    return normalized
+
+
+def _normalize_categories(value) -> list[str] | None:
+    if value is None:
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in _ensure_items(value, "category"):
+        if not isinstance(item, str):
+            raise ValueError("category must be a string or list of strings")
+        text = item.strip().casefold()
+        if text not in SUPPORTED_KINDS:
+            raise ValueError(f"unsupported category: {item!r} (expected 'text' or 'source')")
+        if text not in seen:
+            seen.add(text)
+            normalized.append(text)
+    return normalized
+
+
+def _parse_modified_timestamp(value, *, end_of_day: bool, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is int:
+        if value < 0:
+            raise ValueError(f"{label} timestamp must be non-negative")
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be an ISO-8601 date/datetime string or nanosecond integer")
+    text = value.strip()
+    if not text or "\x00" in text:
+        raise ValueError(f"{label} must not be empty")
+    if _DATE_ONLY_RE.match(text):
+        parsed_date = date.fromisoformat(text)
+        dt = datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day,
+            23 if end_of_day else 0, 59 if end_of_day else 0, 59 if end_of_day else 0,
+            tzinfo=timezone.utc,
+        )
+        delta = dt - _EPOCH
+        ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+        if end_of_day:
+            ns += 999_999_999
+    else:
+        iso = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        delta = dt - _EPOCH
+        ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    if ns < 0:
+        raise ValueError(f"{label} must not be before 1970-01-01T00:00:00Z")
+    return ns
+
+
+def _build_chroma_where(
+    file_ids: list[str] | None,
+    file_types: list[str] | None,
+    extensions: list[str] | None = None,
+    categories: list[str] | None = None,
+    modified_after_ns: int | None = None,
+    modified_before_ns: int | None = None,
+) -> dict | None:
     clauses: list[dict] = []
     if file_ids is not None:
         clauses.append({"file_id": file_ids[0]} if len(file_ids) == 1 else {"file_id": {"$in": file_ids}})
@@ -114,6 +209,14 @@ def _build_chroma_where(file_ids: list[str] | None, file_types: list[str] | None
         if exts:
             type_clauses.append({"extension": exts[0]} if len(exts) == 1 else {"extension": {"$in": exts}})
         clauses.append(type_clauses[0] if len(type_clauses) == 1 else {"$or": type_clauses})
+    if extensions:
+        clauses.append({"extension": extensions[0]} if len(extensions) == 1 else {"extension": {"$in": extensions}})
+    if categories:
+        clauses.append({"kind": categories[0]} if len(categories) == 1 else {"kind": {"$in": categories}})
+    if modified_after_ns is not None:
+        clauses.append({"modified_ns": {"$gte": modified_after_ns}})
+    if modified_before_ns is not None:
+        clauses.append({"modified_ns": {"$lte": modified_before_ns}})
     if not clauses:
         return None
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
@@ -125,18 +228,26 @@ class SearchRequest(BaseModel):
     offset: int = Field(default=0, ge=0, le=100_000, strict=True)
     project: StrictInt | StrictStr | list[StrictInt | StrictStr] | None = None
     file_type: StrictStr | list[StrictStr] | None = None
+    extension: StrictStr | list[StrictStr] | None = None
+    category: StrictStr | list[StrictStr] | None = None
     directory: StrictStr | list[StrictStr] | None = None
+    modified_after: StrictInt | StrictStr | None = None
+    modified_before: StrictInt | StrictStr | None = None
     group_by_file: bool = Field(default=False, strict=True)
     max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
     min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     ranking_strategy: RankingStrategy | None = None
     snippet_length: int = Field(default=320, ge=40, le=1000, strict=True)
+    fusion_strategy: FusionStrategy = "rrf"
+    rrf_k: int = Field(default=60, ge=1, le=1000, strict=True)
+    semantic_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    keyword_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
 
-    @field_validator("min_score", mode="before")
+    @field_validator("min_score", "semantic_weight", "keyword_weight", mode="before")
     @classmethod
-    def _validate_min_score(cls, value):
+    def _validate_non_bool_float(cls, value):
         if isinstance(value, bool):
-            raise ValueError("min_score must be a number, not a boolean")
+            raise ValueError("numeric field must be a number, not a boolean")
         return value
 
     @field_validator("project", mode="before")
@@ -151,11 +262,45 @@ class SearchRequest(BaseModel):
         _normalize_file_types(value)
         return value
 
+    @field_validator("extension", mode="before")
+    @classmethod
+    def _validate_extension(cls, value):
+        _normalize_extensions(value)
+        return value
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, value):
+        _normalize_categories(value)
+        return value
+
     @field_validator("directory", mode="before")
     @classmethod
     def _validate_directory(cls, value):
         _normalize_directories(value)
         return value
+
+    @field_validator("modified_after", mode="before")
+    @classmethod
+    def _validate_modified_after(cls, value):
+        _parse_modified_timestamp(value, end_of_day=False, label="modified_after")
+        return value
+
+    @field_validator("modified_before", mode="before")
+    @classmethod
+    def _validate_modified_before(cls, value):
+        _parse_modified_timestamp(value, end_of_day=True, label="modified_before")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_modified_range(self):
+        after_ns = _parse_modified_timestamp(self.modified_after, end_of_day=False, label="modified_after")
+        before_ns = _parse_modified_timestamp(self.modified_before, end_of_day=True, label="modified_before")
+        if after_ns is not None and before_ns is not None and after_ns > before_ns:
+            raise ValueError("modified_after must not be later than modified_before")
+        if self.semantic_weight + self.keyword_weight <= 0.0:
+            raise ValueError("semantic_weight + keyword_weight must be positive")
+        return self
 
 
 class HighlightSpan(BaseModel):
@@ -167,6 +312,7 @@ class HighlightSpan(BaseModel):
 class SearchResult(BaseModel):
     file_id: str
     directory_id: int
+    project: str
     path: str
     relative_path: str
     kind: str
@@ -209,6 +355,7 @@ class FileChunkMatch(BaseModel):
 class FileSearchResult(BaseModel):
     file_id: str
     directory_id: int
+    project: str
     path: str
     relative_path: str
     kind: str
@@ -256,22 +403,115 @@ def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
     )
 
 
-def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
-    chunk = hit.chunk
-    contextual = generate_snippet(chunk.text, query, base_char=chunk.start_char, config=snippet_config)
+def _row_project(row) -> str:
+    explicit = row["project_name"] if "project_name" in row.keys() else None
+    return explicit or Path(row["root_path"]).name or row["root_path"]
+
+
+def _build_search_result(
+    *,
+    file_id: str,
+    directory_id: int,
+    project: str,
+    path: str,
+    relative_path: str,
+    kind: str,
+    extension: str,
+    modified_ns: int,
+    chunk_number: int,
+    start_char: int,
+    end_char: int,
+    text: str,
+    score: float,
+    query: str,
+    snippet_config: SnippetConfig,
+) -> SearchResult:
+    contextual = generate_snippet(text, query, base_char=start_char, config=snippet_config)
     return SearchResult(
-        file_id=row["id"], directory_id=row["directory_id"],
-        path=str(Path(row["root_path"]) / row["relative_path"]),
-        relative_path=row["relative_path"], kind=chunk.file.kind,
-        extension=chunk.file.extension, modified_ns=row["modified_ns"],
-        chunk_number=chunk.chunk_number, start_char=chunk.start_char,
-        end_char=chunk.end_char, snippet=contextual.text,
+        file_id=file_id,
+        directory_id=directory_id,
+        project=project,
+        path=path,
+        relative_path=relative_path,
+        kind=kind,
+        extension=extension,
+        modified_ns=modified_ns,
+        chunk_number=chunk_number,
+        start_char=start_char,
+        end_char=end_char,
+        snippet=contextual.text,
         highlighted_snippet=contextual.highlighted_text,
         highlights=[HighlightSpan(start=h.start, end=h.end, text=h.text) for h in contextual.highlights],
         snippet_start_char=contextual.start_char,
         snippet_end_char=contextual.end_char,
-        score=1.0 - hit.distance,
+        score=score,
     )
+
+
+def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> SearchResult:
+    chunk = hit.chunk
+    safe_path = resolve_catalog_path(row["root_path"], row["relative_path"], require_absolute_root=False)
+    return _build_search_result(
+        file_id=row["id"],
+        directory_id=row["directory_id"],
+        project=_row_project(row),
+        path=str(safe_path),
+        relative_path=row["relative_path"],
+        kind=chunk.file.kind,
+        extension=chunk.file.extension,
+        modified_ns=row["modified_ns"],
+        chunk_number=chunk.chunk_number,
+        start_char=chunk.start_char,
+        end_char=chunk.end_char,
+        text=chunk.text,
+        score=1.0 - hit.distance,
+        query=query,
+        snippet_config=snippet_config,
+    )
+
+
+def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetConfig) -> SearchResult:
+    safe_path = resolve_catalog_path(hit.root_path, hit.relative_path, require_absolute_root=False)
+    return _build_search_result(
+        file_id=hit.file_id,
+        directory_id=hit.directory_id,
+        project=hit.project,
+        path=str(safe_path),
+        relative_path=hit.relative_path,
+        kind=hit.kind,
+        extension=hit.extension,
+        modified_ns=hit.modified_ns,
+        chunk_number=hit.chunk_number,
+        start_char=hit.start_char,
+        end_char=hit.end_char,
+        text=hit.text,
+        score=hit.score,
+        query=query,
+        snippet_config=snippet_config,
+    )
+
+
+def _resolve_filters(request: SearchRequest, catalog: MetadataStore) -> tuple[bool, dict]:
+    projects = _normalize_projects(request.project)
+    directories = _normalize_directories(request.directory)
+    file_types = _normalize_file_types(request.file_type)
+    extensions = _normalize_extensions(request.extension)
+    categories = _normalize_categories(request.category)
+    modified_after_ns = _parse_modified_timestamp(request.modified_after, end_of_day=False, label="modified_after")
+    modified_before_ns = _parse_modified_timestamp(request.modified_before, end_of_day=True, label="modified_before")
+    file_ids = None
+    if projects is not None or directories is not None:
+        file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
+        if not file_ids:
+            return True, {}
+    return False, {
+        "file_ids": file_ids,
+        "file_types": file_types,
+        "extensions": extensions,
+        "categories": categories,
+        "modified_after_ns": modified_after_ns,
+        "modified_before_ns": modified_before_ns,
+    }
 
 
 def _below_min_score(hits: list, min_score: float | None) -> bool:
@@ -281,25 +521,39 @@ def _below_min_score(hits: list, min_score: float | None) -> bool:
     return sorted_by_distance and (1.0 - hits[-1].distance) < min_score
 
 
+def _rank_batch(raw_results: list, config: RankingConfig, *, for_files: bool, group_files: bool) -> list:
+    if for_files:
+        return group_by_file(raw_results, config)
+    return rank_chunks(raw_results, config, group_files=group_files)
+
+
+def _should_stop_batch(ranked: list, *, needed: int, need_file_pool: bool,
+                       config: RankingConfig, fetch_limit: int, count: int,
+                       hits_count: int, min_score_cutoff: bool) -> bool:
+    enough = (
+        len(ranked) >= needed
+        and not (need_file_pool and config.strategy != "max" and fetch_limit < count and hits_count == fetch_limit)
+    )
+    return enough or fetch_limit >= count or hits_count < fetch_limit or min_score_cutoff
+
+
 def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],
                             catalog: MetadataStore, vectors: TextChunkStore, *,
                             config: RankingConfig, snippet_config: SnippetConfig,
-                            for_files: bool) -> list:
+                            for_files: bool, needed_override: int | None = None,
+                            resolved_filters: tuple[bool, dict] | None = None) -> list:
     count = vectors.count()
     if not count:
         return []
-    projects = _normalize_projects(request.project)
-    directories = _normalize_directories(request.directory)
-    file_types = _normalize_file_types(request.file_type)
-    file_ids = None
-    if projects is not None or directories is not None:
-        file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
-        if not file_ids:
-            return []
-    where = _build_chroma_where(file_ids, file_types)
+    early_empty, filter_args = resolved_filters if resolved_filters is not None else _resolve_filters(request, catalog)
+    if early_empty:
+        return []
+    where = _build_chroma_where(**filter_args)
     vector = get_encoder().embed_query(request.query)
-    needed = request.offset + request.limit + 1
-    need_file_pool = for_files or request.group_by_file or config.max_chunks_per_file is not None
+    needed = needed_override or (request.offset + request.limit + 1)
+    need_file_pool = (needed_override is None) and (
+        for_files or request.group_by_file or config.max_chunks_per_file is not None
+    )
     initial = max(needed * 4, 20) if need_file_pool else needed
     candidates = min(initial, count)
     while True:
@@ -307,21 +561,22 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
             vector, limit=candidates, where=where
         )
         files = catalog.indexed_files(hit.chunk.file_id for hit in hits) if hits else {}
-        raw_results = [
-            _hit_to_result(hit, row, request.query, snippet_config)
-            for hit in hits
-            if (row := files.get(hit.chunk.file_id)) is not None
-            and hit.chunk.file.modified_ns == row["modified_ns"]
-        ]
-        if for_files:
-            ranked = group_by_file(raw_results, config)
-        else:
-            ranked = rank_chunks(raw_results, config, group_files=request.group_by_file)
-        enough = (
-            len(ranked) >= needed
-            and not (need_file_pool and config.strategy != "max" and candidates < count and len(hits) == candidates)
-        )
-        if enough or candidates >= count or len(hits) < candidates or _below_min_score(hits, config.min_score):
+        raw_results = []
+        for hit in hits:
+            row = files.get(hit.chunk.file_id)
+            if row is None or hit.chunk.file.modified_ns != row["modified_ns"]:
+                continue
+            try:
+                raw_results.append(_hit_to_result(hit, row, request.query, snippet_config))
+            except UnsafeFilePathError:
+                continue
+        group_files = False if needed_override is not None else request.group_by_file
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
+        if _should_stop_batch(
+            ranked, needed=needed, need_file_pool=need_file_pool, config=config,
+            fetch_limit=candidates, count=count, hits_count=len(hits),
+            min_score_cutoff=_below_min_score(hits, config.min_score),
+        ):
             return ranked
         # Stale, duplicate, or same-file chunks can occupy the nearest-neighbor slots.
         candidates = min(2 * candidates, count)
@@ -337,6 +592,7 @@ def _to_file_result(group) -> FileSearchResult:
     return FileSearchResult(
         file_id=head.file_id,
         directory_id=head.directory_id,
+        project=head.project,
         path=head.path,
         relative_path=head.relative_path,
         kind=head.kind,
@@ -390,6 +646,175 @@ def search_paginated(request: SearchRequest, get_encoder: Callable[[], TextEmbed
     )
     page, has_more = _paginate(ranked, request)
     return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def _collect_keyword_results(request: SearchRequest, catalog: MetadataStore,
+                             keywords: KeywordChunkStore, *, config: RankingConfig,
+                             snippet_config: SnippetConfig, for_files: bool,
+                             needed_override: int | None = None,
+                             resolved_filters: tuple[bool, dict] | None = None) -> list:
+    count = keywords.count()
+    if not count:
+        return []
+    early_empty, filter_args = resolved_filters if resolved_filters is not None else _resolve_filters(request, catalog)
+    if early_empty:
+        return []
+    needed = needed_override or (request.offset + request.limit + 1)
+    need_file_pool = (needed_override is None) and (
+        for_files or request.group_by_file or config.max_chunks_per_file is not None
+    )
+    fetch_limit = min(max(needed * 4, 50) if need_file_pool else needed, count)
+    while True:
+        hits = keywords.search(request.query, limit=fetch_limit, **filter_args)
+        raw_results = []
+        for hit in hits:
+            try:
+                raw_results.append(_keyword_hit_to_result(hit, request.query, snippet_config))
+            except UnsafeFilePathError:
+                continue
+        group_files = False if needed_override is not None else request.group_by_file
+        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
+        below_min = bool(hits and config.min_score is not None and hits[-1].score < config.min_score)
+        if _should_stop_batch(
+            ranked, needed=needed, need_file_pool=need_file_pool, config=config,
+            fetch_limit=fetch_limit, count=count, hits_count=len(hits), min_score_cutoff=below_min,
+        ):
+            return ranked
+        fetch_limit = min(2 * fetch_limit, count)
+
+
+def keyword_search(request: SearchRequest, catalog: MetadataStore, keywords: KeywordChunkStore, *,
+                   ranking: RankingConfig | None = None,
+                   snippet: SnippetConfig | None = None) -> PaginatedSearchResponse:
+    """Execute exact SQLite FTS5 keyword search independently of vector retrieval."""
+    config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    ranked = _collect_keyword_results(
+        request, catalog, keywords, config=config, snippet_config=snippet_config, for_files=False
+    )
+    page, has_more = _paginate(ranked, request)
+    return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def keyword_search_files(request: SearchRequest, catalog: MetadataStore, keywords: KeywordChunkStore, *,
+                         ranking: RankingConfig | None = None,
+                         snippet: SnippetConfig | None = None) -> FileSearchResponse:
+    """Execute exact SQLite FTS5 keyword search grouped and prioritized by file."""
+    config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    groups = _collect_keyword_results(
+        request, catalog, keywords, config=config, snippet_config=snippet_config, for_files=True
+    )
+    page, has_more = _paginate(groups, request)
+    return FileSearchResponse(
+        results=[_to_file_result(group) for group in page],
+        limit=request.limit,
+        offset=request.offset,
+        has_more=has_more,
+    )
+
+
+def _resolve_hybrid_config(request: SearchRequest, hybrid: HybridConfig | None = None) -> HybridConfig:
+    if hybrid is not None:
+        return hybrid
+    return HybridConfig(
+        strategy=request.fusion_strategy,
+        rrf_k=request.rrf_k,
+        semantic_weight=request.semantic_weight,
+        keyword_weight=request.keyword_weight,
+    )
+
+
+def _collect_hybrid_results(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    config: RankingConfig,
+    hybrid_config: HybridConfig,
+    snippet_config: SnippetConfig,
+    for_files: bool,
+) -> list:
+    resolved = _resolve_filters(request, catalog)
+    if resolved[0]:
+        return []
+    needed = request.offset + request.limit + 1
+    pool_needed = max(needed * 4, 40)
+    candidate_ranking = RankingConfig(strategy="max", deduplicate_chunks=config.deduplicate_chunks)
+
+    semantic_items = (
+        _collect_ranked_results(
+            request, get_encoder, catalog, vectors,
+            config=candidate_ranking, snippet_config=snippet_config,
+            for_files=False, needed_override=pool_needed, resolved_filters=resolved,
+        )
+        if hybrid_config.semantic_weight > 0.0
+        else []
+    )
+    keyword_items = (
+        _collect_keyword_results(
+            request, catalog, keywords,
+            config=candidate_ranking, snippet_config=snippet_config,
+            for_files=False, needed_override=pool_needed, resolved_filters=resolved,
+        )
+        if hybrid_config.keyword_weight > 0.0
+        else []
+    )
+    fused = fuse_results(semantic_items, keyword_items, hybrid_config)
+    return _rank_batch(fused, config, for_files=for_files, group_files=request.group_by_file)
+
+
+def hybrid_search(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    ranking: RankingConfig | None = None,
+    hybrid: HybridConfig | None = None,
+    snippet: SnippetConfig | None = None,
+) -> PaginatedSearchResponse:
+    """Combine semantic vector retrieval and SQLite FTS5 keyword retrieval using configurable fusion."""
+    config = _resolve_ranking_config(request, for_files=False, ranking=ranking)
+    hybrid_config = _resolve_hybrid_config(request, hybrid=hybrid)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    ranked = _collect_hybrid_results(
+        request, get_encoder, catalog, vectors, keywords,
+        config=config, hybrid_config=hybrid_config, snippet_config=snippet_config, for_files=False,
+    )
+    page, has_more = _paginate(ranked, request)
+    return PaginatedSearchResponse(results=page, limit=request.limit, offset=request.offset, has_more=has_more)
+
+
+def hybrid_search_files(
+    request: SearchRequest,
+    get_encoder: Callable[[], TextEmbedder],
+    catalog: MetadataStore,
+    vectors: TextChunkStore,
+    keywords: KeywordChunkStore,
+    *,
+    ranking: RankingConfig | None = None,
+    hybrid: HybridConfig | None = None,
+    snippet: SnippetConfig | None = None,
+) -> FileSearchResponse:
+    """Combine semantic and keyword retrieval and group fused results by file."""
+    config = _resolve_ranking_config(request, for_files=True, ranking=ranking)
+    hybrid_config = _resolve_hybrid_config(request, hybrid=hybrid)
+    snippet_config = _resolve_snippet_config(request, snippet=snippet)
+    groups = _collect_hybrid_results(
+        request, get_encoder, catalog, vectors, keywords,
+        config=config, hybrid_config=hybrid_config, snippet_config=snippet_config, for_files=True,
+    )
+    page, has_more = _paginate(groups, request)
+    return FileSearchResponse(
+        results=[_to_file_result(group) for group in page],
+        limit=request.limit,
+        offset=request.offset,
+        has_more=has_more,
+    )
 
 
 def search_files(request: SearchRequest, get_encoder: Callable[[], TextEmbedder],

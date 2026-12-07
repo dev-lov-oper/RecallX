@@ -13,12 +13,16 @@ from .app.vector_store import TextChunkStore
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="directory to index recursively")
+    parser.add_argument("directories", nargs="+", type=Path, help="directory or directories to index recursively")
+    parser.add_argument("--project", help="optional project display name (for a single directory)")
     parser.add_argument("--data-dir", type=Path, default=Path("data"),
                         help="local SQLite and Chroma storage directory")
     parser.add_argument("--offline", action="store_true", help="use cached model weights only")
     args = parser.parse_args(argv)
+    if args.project is not None and len(args.directories) > 1:
+        parser.error("--project can only be used when indexing a single directory")
     last = None
+    had_errors = False
 
     def display(event: IndexProgress):
         nonlocal last
@@ -30,14 +34,19 @@ def main(argv=None) -> int:
         catalog = MetadataStore(args.data_dir / "catalog.sqlite3")
         embedder = TextEmbedder(local_files_only=args.offline)
         with closing(TextChunkStore(args.data_dir / "chroma")) as vectors:
-            index_directory(args.directory.absolute(), catalog, embedder, vectors, on_progress=display)
+            for directory in args.directories:
+                index_directory(
+                    directory.absolute(), catalog, embedder, vectors,
+                    project=args.project, on_progress=display,
+                )
+                had_errors = had_errors or (last is not None and last.errors > 0)
     except KeyboardInterrupt:
         print("Indexing interrupted.", file=sys.stderr)
         return 130
     except Exception as exc:
         print(f"Indexing failed: {exc}", file=sys.stderr)
         return 1
-    return int(last.errors > 0)
+    return int(had_errors)
 
 
 if __name__ == "__main__":

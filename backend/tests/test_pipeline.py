@@ -28,11 +28,12 @@ class PipelineTest(TestCase):
 
         output = StringIO()
         with redirect_stdout(output):
-            result = main([str(root), "--data-dir", str(data), "--offline"])
+            result = main([str(root), "--project", "SampleNotes", "--data-dir", str(data), "--offline"])
         self.assertEqual(result, 0)
         self.assertIn("[3/3] completed", output.getvalue())
         catalog = MetadataStore(data / "catalog.sqlite3")
         directory, = catalog.directories()
+        self.assertEqual(directory["project"], "SampleNotes")
         files = {Path(row["relative_path"]): row for row in catalog.files(directory["id"])}
         self.assertEqual({path: row["status"] for path, row in files.items()},
                          {Path("notes.md"): "indexed", Path("src/math.py"): "indexed",
@@ -66,7 +67,14 @@ class PipelineTest(TestCase):
             self.assertEqual(projects[0]["indexed_files"], 2)
             filtered = client.get(
                 "/search",
-                params={"query": "square number", "file_type": ".py", "directory": "src", "limit": 1},
+                params={
+                    "query": "square number",
+                    "category": "source",
+                    "extension": ".py",
+                    "directory": "src",
+                    "modified_after": "2020-01-01",
+                    "limit": 1,
+                },
             )
             self.assertEqual(filtered.status_code, 200)
             payload = filtered.json()
@@ -77,3 +85,25 @@ class PipelineTest(TestCase):
             file_results = grouped.json()["results"]
             self.assertEqual(file_results[0]["file_id"], note_id)
             self.assertEqual(file_results[0]["matched_chunks"], 2)
+            kw = client.post("/search/keyword", json={"query": "square"})
+            self.assertEqual(kw.status_code, 200)
+            self.assertEqual(Path(kw.json()["results"][0]["relative_path"]), Path("src/math.py"))
+            kw_files = client.get("/search/keyword/files", params={"query": "notes.md"})
+            self.assertEqual(kw_files.status_code, 200)
+            self.assertEqual(kw_files.json()["results"][0]["file_id"], note_id)
+            # Representative hybrid queries: natural-language paraphrase + exact symbol.
+            hybrid_nl = client.post("/search/hybrid", json={"query": "I forgot my login credentials", "limit": 5})
+            self.assertEqual(hybrid_nl.status_code, 200)
+            nl_results = hybrid_nl.json()["results"]
+            self.assertEqual(nl_results[0]["file_id"], note_id)
+            self.assertEqual(len({(r["file_id"], r["chunk_number"]) for r in nl_results}), len(nl_results))
+            hybrid_sym = client.get("/search/hybrid/files", params={"query": "square"})
+            self.assertEqual(hybrid_sym.status_code, 200)
+            self.assertEqual(Path(hybrid_sym.json()["results"][0]["relative_path"]), Path("src/math.py"))
+            math_id = hybrid_sym.json()["results"][0]["file_id"]
+            math_meta = client.get(f"/files/{math_id}")
+            self.assertEqual(math_meta.status_code, 200)
+            self.assertEqual(math_meta.json()["path"], str(root / "src" / "math.py"))
+            math_preview = client.get(f"/files/{math_id}/preview", params={"query": "square"})
+            self.assertEqual(math_preview.status_code, 200)
+            self.assertIn("<mark>square</mark>", math_preview.json()["highlighted_content"])
