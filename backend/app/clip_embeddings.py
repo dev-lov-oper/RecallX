@@ -51,6 +51,30 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     return float(np.dot(a, b) / denom)
 
 
+def _open_image_from_bytes(data: bytes) -> tuple[str, Image.Image]:
+    if not data:
+        raise ValueError("Cannot encode empty image data")
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img_format = img.format or "UNKNOWN"
+            img.load()
+            oriented = ImageOps.exif_transpose(img)
+            rgb = oriented.convert("RGB")
+            return img_format, rgb
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Unreadable or corrupt image data: {exc}") from exc
+
+
+def inspect_image_bytes(data: bytes) -> tuple[str, int, int]:
+    """Decode encoded image bytes and return normalized (format, width, height)."""
+    img_format, rgb = _open_image_from_bytes(data)
+    try:
+        width, height = rgb.size
+        return img_format, width, height
+    finally:
+        rgb.close()
+
+
 def _decode_rgb_image(source: Path | str | bytes | Image.Image) -> Image.Image:
     if isinstance(source, Image.Image):
         oriented = ImageOps.exif_transpose(source)
@@ -61,15 +85,8 @@ def _decode_rgb_image(source: Path | str | bytes | Image.Image) -> Image.Image:
         data = bytes(source)
     else:
         raise TypeError(f"Unsupported image input type: {type(source).__name__}")
-    if not data:
-        raise ValueError("Cannot encode empty image data")
-    try:
-        with Image.open(BytesIO(data)) as img:
-            img.load()
-            oriented = ImageOps.exif_transpose(img)
-            return oriented.convert("RGB")
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
-        raise ValueError(f"Unreadable or corrupt image data: {exc}") from exc
+    _, rgb = _open_image_from_bytes(data)
+    return rgb
 
 
 class ClipEmbedder:

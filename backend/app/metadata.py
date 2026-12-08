@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS ocr_lines (
     confidence REAL NOT NULL,
     PRIMARY KEY(file_id, start_char)
 );
+CREATE TABLE IF NOT EXISTS visual_images (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    directory_id INTEGER NOT NULL REFERENCES directories(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    format TEXT NOT NULL,
+    duplicate_of TEXT,
+    modified_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_visual_images_sha256 ON visual_images(sha256);
 """
 
 

@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, StrictBool, StrictStr, StringConstraints, ValidationError, field_validator
 from typing import Annotated, Literal
 
+from .clip_embeddings import ClipEmbedder
 from .embeddings import TextEmbedder
 from .files import CatalogFileNotFoundError, UnsafeFilePathError, get_file_metadata, get_file_preview
 from .history import DuplicateQueryNameError, SearchHistoryStore, SearchMode
@@ -36,6 +37,7 @@ from .search import (
     search_paginated,
 )
 from .vector_store import TextChunkStore
+from .visual_store import VisualImageStore
 
 
 def _parse_query_int_or_str(raw: str) -> int | str:
@@ -265,7 +267,9 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         keywords = KeywordChunkStore(directory / "catalog.sqlite3")
         history = SearchHistoryStore(directory / "catalog.sqlite3")
         embedder = None
+        clip_embedder = None
         lock = Lock()
+        clip_lock = Lock()
 
         def get_encoder():
             nonlocal embedder
@@ -277,10 +281,23 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
                         raise HTTPException(503, "The cached RecallX embedding model is unavailable.") from exc
                 return embedder
 
+        def get_clip():
+            nonlocal clip_embedder
+            with clip_lock:
+                if clip_embedder is None:
+                    try:
+                        clip_embedder = ClipEmbedder(local_files_only=True)
+                    except OSError as exc:
+                        raise HTTPException(503, "The cached RecallX CLIP model is unavailable.") from exc
+                return clip_embedder
+
         with closing(TextChunkStore(directory / "chroma")) as vectors:
+            visual_store = VisualImageStore(client=vectors._client)
             app.state.search_resources = (get_encoder, catalog, vectors)
             app.state.keyword_store = keywords
             app.state.history_store = history
+            app.state.visual_store = visual_store
+            app.state.clip_encoder = get_clip
             yield
 
     app = FastAPI(title="RecallX API", lifespan=lifespan)
@@ -302,6 +319,13 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         if store is None:
             raise HTTPException(503, "RecallX search history service is not initialized.")
         return store
+
+    def visual_resources():
+        store = getattr(app.state, "visual_store", None)
+        get_clip = getattr(app.state, "clip_encoder", None)
+        if store is None or get_clip is None:
+            raise HTTPException(503, "RecallX visual indexing service is not initialized.")
+        return get_clip, store
 
     def execute_search(request: SearchRequest, *, mode: SearchMode, grouped: bool,
                        legacy_post: bool = False):
@@ -381,10 +405,12 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
             errors = event.errors
 
         def execute():
+            get_clip, visual = visual_resources()
             try:
                 directory_id = index_directory(
                     target, catalog, get_encoder(), vectors,
-                    project=request.project, keywords=keyword_store(), on_progress=track,
+                    project=request.project, keywords=keyword_store(),
+                    clip_embedder=get_clip, visual_store=visual, on_progress=track,
                 )
             except (ValueError, NotADirectoryError, PermissionError) as exc:
                 raise HTTPException(422, str(exc)) from exc

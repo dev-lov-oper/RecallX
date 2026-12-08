@@ -78,7 +78,7 @@ class SearchHit:
     distance: float
 
 
-def _open_collection(client: chromadb.ClientAPI, name: str, model: dict):
+def open_collection(client: chromadb.ClientAPI, name: str, model: dict, *, close_on_mismatch: bool = True):
     collection = client.get_or_create_collection(
         name=name,
         embedding_function=None,
@@ -86,7 +86,8 @@ def _open_collection(client: chromadb.ClientAPI, name: str, model: dict):
         configuration={"hnsw": {"space": "cosine"}},
     )
     if collection.metadata != model:
-        client.close()
+        if close_on_mismatch:
+            client.close()
         raise ValueError(f"The {name} collection uses a different embedding model")
     return collection
 
@@ -137,8 +138,8 @@ class TextChunkStore:
     def __init__(self, directory: Path | str):
         self._client = chromadb.PersistentClient(path=str(Path(directory).resolve()))
         model = {"model_id": MODEL_ID, "model_revision": MODEL_REVISION}
-        self._collection = _open_collection(self._client, TEXT_COLLECTION, model)
-        self._ocr_collection = _open_collection(self._client, IMAGE_OCR_COLLECTION, model)
+        self._collection = open_collection(self._client, TEXT_COLLECTION, model)
+        self._ocr_collection = open_collection(self._client, IMAGE_OCR_COLLECTION, model)
         self._batch_size = min(256, self._client.get_max_batch_size())
 
     @property

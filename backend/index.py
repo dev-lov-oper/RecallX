@@ -5,10 +5,12 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from .app.clip_embeddings import ClipEmbedder
 from .app.embeddings import TextEmbedder
 from .app.indexing import IndexProgress, index_directory
 from .app.metadata import MetadataStore
 from .app.vector_store import TextChunkStore
+from .app.visual_store import VisualImageStore
 
 
 def main(argv=None) -> int:
@@ -33,11 +35,21 @@ def main(argv=None) -> int:
     try:
         catalog = MetadataStore(args.data_dir / "catalog.sqlite3")
         embedder = TextEmbedder(local_files_only=args.offline)
+        clip_embedder = None
+
+        def get_clip():
+            nonlocal clip_embedder
+            if clip_embedder is None:
+                clip_embedder = ClipEmbedder(local_files_only=args.offline)
+            return clip_embedder
+
         with closing(TextChunkStore(args.data_dir / "chroma")) as vectors:
+            visual_store = VisualImageStore(client=vectors._client)
             for directory in args.directories:
                 index_directory(
                     directory.absolute(), catalog, embedder, vectors,
-                    project=args.project, on_progress=display,
+                    project=args.project, clip_embedder=get_clip,
+                    visual_store=visual_store, on_progress=display,
                 )
                 had_errors = had_errors or (last is not None and last.errors > 0)
     except KeyboardInterrupt:
