@@ -54,6 +54,8 @@ class KeywordHit:
     pdf_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
     docx_metadata: dict[str, str | int] | None = None
+    ocr_confidence: float | None = None
+    ocr_metadata: dict[str, str | int | float] | None = None
 
 
 def _split_camel(token: str) -> list[str]:
@@ -207,8 +209,8 @@ class KeywordChunkStore:
             clauses.append("chunk_fts.file_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(list(set(file_ids))))
         if file_types:
-            kinds = [ft for ft in file_types if ft in ("text", "source")]
-            exts = [ft for ft in file_types if ft not in ("text", "source")]
+            kinds = [ft for ft in file_types if ft in ("text", "source", "image")]
+            exts = [ft for ft in file_types if ft not in ("text", "source", "image")]
             sub_clauses: list[str] = []
             if kinds:
                 sub_clauses.append(_in_clause("chunk_fts.kind", kinds, params))
@@ -242,6 +244,14 @@ class KeywordChunkStore:
                 docx_documents.metadata_json AS docx_metadata_json,
                 pdf_pages.page_number,
                 pdf_documents.metadata_json,
+                ocr_documents.metadata_json AS ocr_metadata_json,
+                (
+                    SELECT AVG(ocr_lines.confidence)
+                    FROM ocr_lines
+                    WHERE ocr_lines.file_id = files.id
+                        AND ocr_lines.end_char > chunk_fts.start_char
+                        AND ocr_lines.start_char < chunk_fts.end_char
+                ) AS ocr_confidence,
                 bm25(chunk_fts, 3.0, 2.0, 1.0, 0.5) AS rank_score,
                 files.directory_id,
                 files.relative_path,
@@ -259,6 +269,7 @@ class KeywordChunkStore:
             LEFT JOIN pdf_pages ON pdf_pages.file_id = pdf_documents.file_id
                 AND chunk_fts.start_char >= pdf_pages.start_char
                 AND chunk_fts.start_char < pdf_pages.end_char
+            LEFT JOIN ocr_documents ON ocr_documents.file_id = files.id
             WHERE {where_sql}
             ORDER BY rank_score ASC, chunk_fts.file_id ASC, chunk_fts.chunk_number ASC
             LIMIT ?
@@ -289,5 +300,7 @@ class KeywordChunkStore:
                 docx_block=DocxBlock(**json.loads(row["block_json"])) if row["block_json"] else None,
                 docx_metadata=json.loads(row["docx_metadata_json"]) if row["docx_metadata_json"] else None,
                 pdf_metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else None,
+                ocr_confidence=round(float(row["ocr_confidence"]), 4) if row["ocr_confidence"] is not None else None,
+                ocr_metadata=json.loads(row["ocr_metadata_json"]) if row["ocr_metadata_json"] else None,
             ))
         return hits

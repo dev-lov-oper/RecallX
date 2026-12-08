@@ -35,6 +35,10 @@ def _metadata(chunk: TextChunk) -> dict:
     if chunk.docx_block is not None:
         metadata.update(docx_block=json.dumps(asdict(chunk.docx_block)),
                         docx_metadata=json.dumps(chunk.docx_metadata))
+    if chunk.ocr_metadata is not None:
+        metadata["ocr_metadata"] = json.dumps(chunk.ocr_metadata)
+    if chunk.ocr_confidence is not None:
+        metadata["ocr_confidence"] = chunk.ocr_confidence
     return metadata
 
 
@@ -51,6 +55,8 @@ def _restore_chunk(document: str, metadata: dict) -> TextChunk:
         docx_block=DocxBlock(**json.loads(metadata["docx_block"])) if "docx_block" in metadata else None,
         docx_metadata=json.loads(metadata["docx_metadata"]) if "docx_metadata" in metadata else None,
         pdf_metadata=json.loads(metadata["pdf_metadata"]) if "pdf_metadata" in metadata else None,
+        ocr_confidence=metadata.get("ocr_confidence"),
+        ocr_metadata=json.loads(metadata["ocr_metadata"]) if "ocr_metadata" in metadata else None,
     )
 
 

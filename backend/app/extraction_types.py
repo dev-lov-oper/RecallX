@@ -21,6 +21,14 @@ class DocxBlock:
 
 
 @dataclass(frozen=True)
+class OcrLine:
+    text: str
+    confidence: float
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
 class ExtractionResult:
     status: Literal["ok", "partial", "empty", "unreadable", "binary", "unsupported",
                     "encrypted", "corrupt"]
@@ -30,3 +38,5 @@ class ExtractionResult:
     pdf_metadata: dict[str, str | int] | None = None
     docx_blocks: tuple[DocxBlock, ...] = ()
     docx_metadata: dict[str, str | int] | None = None
+    ocr_lines: tuple[OcrLine, ...] = ()
+    ocr_metadata: dict[str, str | int | float] | None = None

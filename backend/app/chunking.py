@@ -21,6 +21,8 @@ class TextChunk:
     pdf_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
     docx_metadata: dict[str, str | int] | None = None
+    ocr_confidence: float | None = None
+    ocr_metadata: dict[str, str | int | float] | None = None
 
 
 def chunk_text(
@@ -51,6 +53,14 @@ def chunk_text(
         for start in range(span.start, span.end, chunk_size - overlap):
             end = min(start + chunk_size, span.end)
             number += 1
+            overlapping_confidences = [
+                line.confidence for line in extraction.ocr_lines
+                if line.end > start and line.start < end
+            ]
+            ocr_confidence = (
+                round(sum(overlapping_confidences) / len(overlapping_confidences), 4)
+                if overlapping_confidences else None
+            )
             yield TextChunk(
                 file_id=file_id, file=file, chunk_number=number, start_char=start,
                 end_char=end, text=text[start:end], encoding=extraction.encoding,
@@ -59,6 +69,8 @@ def chunk_text(
                 pdf_metadata=extraction.pdf_metadata,
                 docx_block=span if isinstance(span, DocxBlock) else None,
                 docx_metadata=extraction.docx_metadata,
+                ocr_confidence=ocr_confidence,
+                ocr_metadata=extraction.ocr_metadata,
             )
             if end == span.end:
                 break

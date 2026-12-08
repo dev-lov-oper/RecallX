@@ -3,10 +3,11 @@
 import codecs
 from .docx_extractor import extract_docx
 from .extraction_types import ExtractionResult
+from .ocr_extractor import extract_ocr
 from .pdf_extractor import extract_pdf
 
 from .filesystem import read_regular_file
-from .scanner import SOURCE, TEXT, ScannedFile
+from .scanner import IMAGE, SOURCE, TEXT, ScannedFile
 
 
 def _extract_text(data: bytes) -> ExtractionResult:
@@ -43,13 +44,17 @@ _EXTRACTORS[".docx"] = extract_docx
 
 def extract_bytes(file: ScannedFile, data: bytes) -> ExtractionResult:
     """Decode the same byte snapshot used to compute the indexing hash."""
-    extractor = _EXTRACTORS.get(file.path.suffix.casefold())
+    ext = file.path.suffix.casefold()
+    if ext in IMAGE:
+        return extract_ocr(data, image_path=file.path)
+    extractor = _EXTRACTORS.get(ext)
     return extractor(data) if extractor else ExtractionResult("unsupported")
 
 
 def extract_file(file: ScannedFile) -> ExtractionResult:
     """Extract one scanner result. A failed read does not interrupt an indexing batch."""
-    if file.path.suffix.casefold() not in _EXTRACTORS:
+    ext = file.path.suffix.casefold()
+    if ext not in _EXTRACTORS and ext not in IMAGE:
         return ExtractionResult("unsupported")
     try:
         data = read_regular_file(file.path)

@@ -10,7 +10,7 @@ from .chunking import chunk_text
 from .extractors import extract_bytes
 from .filesystem import _redirect, read_regular_file
 from .metadata import MetadataStore
-from .scanner import EXCLUDED, PRIVATE_NAMES, SOURCE, TEXT, ScannedFile
+from .scanner import EXCLUDED, IMAGE, PRIVATE_NAMES, SOURCE, TEXT, ScannedFile
 from .snippets import SnippetConfig, SnippetHighlight, generate_snippet
 
 
@@ -114,7 +114,7 @@ def _check_regular_file(path: Path) -> bool:
 def _row_to_scanned_file(row, file_path: Path) -> ScannedFile:
     rel = Path(row["relative_path"])
     ext = rel.suffix.casefold()
-    kind = "text" if ext in TEXT else "source" if ext in SOURCE else "text"
+    kind = "text" if ext in TEXT else "source" if ext in SOURCE else "image" if ext in IMAGE else "text"
     return ScannedFile(
         path=file_path,
         relative_path=rel,

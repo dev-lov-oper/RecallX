@@ -15,6 +15,7 @@ SOURCE = set(
     ".cs .go .rs .rb .php .swift .scala .sh .bash .ps1 .sql .html .css .scss "
     ".vue .svelte .lua .r .dart".split()
 )
+IMAGE = {".png", ".jpg", ".jpeg", ".webp"}
 EXCLUDED = {"node_modules", "build", "dist", "__pycache__"}
 PRIVATE_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials",
                  "secrets", "passwords", "private_key"}
@@ -72,13 +73,13 @@ def _walk(root, directory, fd, files, strict):
                         _walk(root, path, child_fd, files, strict)
                 elif stat.S_ISREG(info.st_mode):
                     extension = path.suffix.casefold()
-                    if extension not in TEXT and extension not in SOURCE and extension not in (".pdf", ".docx"):
+                    if extension not in TEXT and extension not in SOURCE and extension not in IMAGE and extension not in (".pdf", ".docx"):
                         continue
                     if name.split(".", 1)[0] in PRIVATE_NAMES:
                         continue
+                    kind = "source" if extension in SOURCE else "image" if extension in IMAGE else "text"
                     files.append(ScannedFile(path, path.relative_to(root),
-                                             "source" if extension in SOURCE else "text",
-                                             extension, info.st_size, info.st_mtime_ns))
+                                             kind, extension, info.st_size, info.st_mtime_ns))
             except (PermissionError, FileNotFoundError, NotADirectoryError):
                 # A descendant may disappear or become inaccessible during discovery.
                 if strict:

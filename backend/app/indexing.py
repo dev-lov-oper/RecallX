@@ -35,6 +35,7 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
         try:
             db.execute("DELETE FROM docx_documents WHERE file_id=?", (file_id,))
             db.execute("DELETE FROM pdf_documents WHERE file_id=?", (file_id,))
+            db.execute("DELETE FROM ocr_documents WHERE file_id=?", (file_id,))
             if file is not None:
                 extraction = extract_bytes(file, data)
                 if extraction.status not in ("ok", "partial", "empty", "binary"):
@@ -50,6 +51,11 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                                (file_id, json.dumps(extraction.pdf_metadata)))
                     db.executemany("INSERT INTO pdf_pages(file_id,start_char,end_char,page_number) VALUES (?,?,?,?)",
                                    ((file_id, p.start, p.end, p.number) for p in extraction.pages))
+                if extraction.ocr_metadata is not None:
+                    db.execute("INSERT INTO ocr_documents(file_id,metadata_json) VALUES (?,?)",
+                               (file_id, json.dumps(extraction.ocr_metadata)))
+                    db.executemany("INSERT INTO ocr_lines(file_id,start_char,end_char,confidence) VALUES (?,?,?,?)",
+                                   ((file_id, line.start, line.end, line.confidence) for line in extraction.ocr_lines))
             vectors.delete_file(file_id)
             if keywords is not None:
                 keywords.delete_file(file_id, db=db)

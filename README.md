@@ -42,6 +42,8 @@ heading path and the paragraph, heading or table row it came from. Table and row
 numbers start at one. Results also include available Word core properties, such as
 title, author and modification date. Use `"extension": ".docx"` to search Word files.
 
+Images (`.png`, `.jpg`, `.jpeg`, `.webp`) are processed with local PaddleOCR so text inside screenshots, diagrams, and photos becomes searchable. Image results include `ocr_confidence`, `ocr_metadata` (image dimensions, format, confidence stats, and path), and the validated original image path. Unreadable or corrupted images record a per-file error without interrupting indexing.
+
 ### 3. Start RecallX
 
 ```powershell
@@ -78,7 +80,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search/hybrid `
   -Body '{"query": "token", "project": "MyNotes", "extension": ".py", "modified_after": "2026-01-01"}'
 ```
 
-Available filters: `project`, `directory`, `category` (`text` or `source`), `extension` (e.g. `.py`, `.md`), `modified_after`, and `modified_before`.
+Available filters: `project`, `directory`, `category` (`text`, `source`, or `image`), `extension` (e.g. `.py`, `.md`, `.png`), `modified_after`, and `modified_before`.
 
 ---
 

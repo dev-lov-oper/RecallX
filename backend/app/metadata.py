@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS pdf_pages (
     page_number INTEGER NOT NULL,
     PRIMARY KEY(file_id, start_char)
 );
+CREATE TABLE IF NOT EXISTS ocr_documents (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    metadata_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ocr_lines (
+    file_id TEXT NOT NULL REFERENCES ocr_documents(file_id) ON DELETE CASCADE,
+    start_char INTEGER NOT NULL,
+    end_char INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    PRIMARY KEY(file_id, start_char)
+);
 """
 
 

@@ -55,7 +55,7 @@ class ExtractorTest(TestCase):
             self.assertEqual(extract_file(file).status, "unreadable")
         file.path.unlink()
         self.assertEqual(extract_file(file).status, "unreadable")
-        other = replace(file, path=file.path.with_suffix(".png"))
+        other = replace(file, path=file.path.with_suffix(".zip"))
         self.assertEqual(extract_file(other).status, "unsupported")
 
     def test_redirect_after_discovery(self):

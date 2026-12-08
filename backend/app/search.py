@@ -23,12 +23,12 @@ from .ranking import (
     group_by_file,
     rank_chunks,
 )
-from .scanner import SOURCE, TEXT
+from .scanner import IMAGE, SOURCE, TEXT
 from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
 
-SUPPORTED_KINDS = ("text", "source")
-SUPPORTED_EXTENSIONS = TEXT | SOURCE | {".pdf", ".docx"}
+SUPPORTED_KINDS = ("text", "source", "image")
+SUPPORTED_EXTENSIONS = TEXT | SOURCE | IMAGE | {".pdf", ".docx"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -146,7 +146,7 @@ def _normalize_categories(value) -> list[str] | None:
             raise ValueError("category must be a string or list of strings")
         text = item.strip().casefold()
         if text not in SUPPORTED_KINDS:
-            raise ValueError(f"unsupported category: {item!r} (expected 'text' or 'source')")
+            raise ValueError(f"unsupported category: {item!r} (expected 'text', 'source', or 'image')")
         if text not in seen:
             seen.add(text)
             normalized.append(text)
@@ -315,6 +315,8 @@ class SearchResult(BaseModel):
     pdf_metadata: dict[str, str | int] | None = None
     docx_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
+    ocr_confidence: float | None = None
+    ocr_metadata: dict[str, str | int | float] | None = None
     file_id: str
     directory_id: int
     project: str
@@ -350,6 +352,8 @@ class FileChunkMatch(BaseModel):
     pdf_metadata: dict[str, str | int] | None = None
     docx_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
+    ocr_confidence: float | None = None
+    ocr_metadata: dict[str, str | int | float] | None = None
     chunk_number: int
     start_char: int
     end_char: int
@@ -438,10 +442,13 @@ def _build_search_result(
     pdf_metadata: dict | None,
     docx_block: DocxBlock | None,
     docx_metadata: dict | None,
+    ocr_confidence: float | None = None,
+    ocr_metadata: dict | None = None,
 ) -> SearchResult:
     contextual = generate_snippet(text, query, base_char=start_char, config=snippet_config)
     return SearchResult(
         docx_block=docx_block, docx_metadata=docx_metadata,
+        ocr_confidence=ocr_confidence, ocr_metadata=ocr_metadata,
         page_number=page_number, pdf_metadata=pdf_metadata,
         file_id=file_id,
         directory_id=directory_id,
@@ -477,6 +484,7 @@ def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> Searc
         modified_ns=row["modified_ns"],
         page_number=chunk.page_number, pdf_metadata=chunk.pdf_metadata,
         docx_block=chunk.docx_block, docx_metadata=chunk.docx_metadata,
+        ocr_confidence=chunk.ocr_confidence, ocr_metadata=chunk.ocr_metadata,
         chunk_number=chunk.chunk_number,
         start_char=chunk.start_char,
         end_char=chunk.end_char,
@@ -499,6 +507,7 @@ def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetC
         extension=hit.extension,
         modified_ns=hit.modified_ns,
         docx_block=hit.docx_block, docx_metadata=hit.docx_metadata,
+        ocr_confidence=hit.ocr_confidence, ocr_metadata=hit.ocr_metadata,
         page_number=hit.page_number, pdf_metadata=hit.pdf_metadata,
         chunk_number=hit.chunk_number,
         start_char=hit.start_char,
@@ -623,6 +632,7 @@ def _to_file_result(group) -> FileSearchResult:
             FileChunkMatch(
                 page_number=chunk.page_number, pdf_metadata=chunk.pdf_metadata,
                 docx_block=chunk.docx_block, docx_metadata=chunk.docx_metadata,
+                ocr_confidence=chunk.ocr_confidence, ocr_metadata=chunk.ocr_metadata,
                 chunk_number=chunk.chunk_number,
                 start_char=chunk.start_char,
                 end_char=chunk.end_char,

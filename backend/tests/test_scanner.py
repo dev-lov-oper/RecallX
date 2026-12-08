@@ -25,7 +25,7 @@ class ScannerTest(TestCase):
         self.write("notes.md")
         for folder in (".hidden", ".git", ".venv", "node_modules", "build", "dist"):
             self.write(f"src/{folder}/nested/ignored.txt")
-        for name in (".env", ".hidden.md", "photo.png", "credentials.txt", "id_rsa.py"):
+        for name in (".env", ".hidden.md", "archive.zip", "credentials.txt", "id_rsa.py"):
             self.write(name)
         (self.base / "outside.txt").touch()
         notes, code = scan_directory(self.root)
@@ -35,6 +35,20 @@ class ScannerTest(TestCase):
         self.assertEqual(code.relative_path, Path("src/nested/app.PY"))
         self.assertEqual((code.kind, code.extension, code.size_bytes), ("source", ".py", 4))
         self.assertEqual(code.modified_ns, source.stat().st_mtime_ns)
+
+    def test_scans_supported_images(self):
+        for name in ("shot.PNG", "photo.jpg", "scan.jpeg", "diagram.webp", "archive.zip"):
+            self.write(name)
+        scanned = scan_directory(self.root)
+        self.assertEqual(
+            [(item.relative_path.as_posix(), item.kind, item.extension) for item in scanned],
+            [
+                ("diagram.webp", "image", ".webp"),
+                ("photo.jpg", "image", ".jpg"),
+                ("scan.jpeg", "image", ".jpeg"),
+                ("shot.PNG", "image", ".png"),
+            ],
+        )
 
     def test_root_validation(self):
         self.assertEqual(scan_directory(self.root), [])
