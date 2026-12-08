@@ -194,6 +194,24 @@ class TextChunkStore:
                 return EmbeddedChunk(chunk, rows["embeddings"][0].tolist())
         return None
 
+    def _search_one(self, collection, vector: list[float], limit: int, where: dict | None) -> list[SearchHit]:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        if where is not None and (not isinstance(where, dict) or not where):
+            raise ValueError("where must be a non-empty dictionary")
+        _check_vector(vector)
+        return _query_collection(collection, vector, limit, where)
+
+    def search_text_chunks(self, vector: list[float], limit: int = 5, *,
+                           where: dict | None = None) -> list[SearchHit]:
+        """Retrieve nearest chunks exclusively from the text_chunks collection."""
+        return self._search_one(self._collection, vector, limit, where)
+
+    def search_image_ocr(self, vector: list[float], limit: int = 5, *,
+                         where: dict | None = None) -> list[SearchHit]:
+        """Retrieve nearest chunks exclusively from the image_ocr collection."""
+        return self._search_one(self._ocr_collection, vector, limit, where)
+
     def search(self, vector: list[float], limit: int = 5, *,
                where: dict | None = None) -> list[SearchHit]:
         """Retrieve nearest chunks across active collections in ascending cosine-distance order."""

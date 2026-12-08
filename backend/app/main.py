@@ -18,6 +18,11 @@ from .history import DuplicateQueryNameError, SearchHistoryStore, SearchMode
 from .indexing import index_directory
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, normalize_project_name
+from .multimodal import (
+    MultimodalSearchRequest,
+    MultimodalSearchResponse,
+    search_multimodal,
+)
 from .search import (
     FileSearchResponse,
     HealthResponse,
@@ -103,6 +108,62 @@ def _query_search_request(
             fusion_strategy=fusion_strategy,
             rrf_k=rrf_k,
             semantic_weight=semantic_weight,
+            keyword_weight=keyword_weight,
+        )
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+
+
+def _query_multimodal_search_request(
+    query: str = Query(...),
+    limit: int = Query(default=10),
+    offset: int = Query(default=0),
+    project: list[str] | None = Query(default=None),
+    file_type: list[str] | None = Query(default=None),
+    extension: list[str] | None = Query(default=None),
+    category: list[str] | None = Query(default=None),
+    result_type: list[str] | None = Query(default=None),
+    collections: list[str] | None = Query(default=None),
+    directory: list[str] | None = Query(default=None),
+    modified_after: str | None = Query(default=None),
+    modified_before: str | None = Query(default=None),
+    include_keyword: bool = Query(default=True),
+    deduplicate_images: bool = Query(default=True),
+    min_score: float | None = Query(default=None),
+    snippet_length: int = Query(default=320),
+    rrf_k: int = Query(default=60),
+    text_weight: float = Query(default=1.0),
+    ocr_weight: float = Query(default=1.0),
+    visual_weight: float = Query(default=1.0),
+    keyword_weight: float = Query(default=0.75),
+) -> MultimodalSearchRequest:
+    parsed_projects = (
+        None if project is None else _collapse_query_param([_parse_query_int_or_str(p) for p in project])
+    )
+    parsed_after = None if modified_after is None else _parse_query_int_or_str(modified_after)
+    parsed_before = None if modified_before is None else _parse_query_int_or_str(modified_before)
+    try:
+        return MultimodalSearchRequest(
+            query=query,
+            limit=limit,
+            offset=offset,
+            project=parsed_projects,
+            file_type=_collapse_query_param(file_type),
+            extension=_collapse_query_param(extension),
+            category=_collapse_query_param(category),
+            result_type=_collapse_query_param(result_type),
+            collections=_collapse_query_param(collections),
+            directory=_collapse_query_param(directory),
+            modified_after=parsed_after,
+            modified_before=parsed_before,
+            include_keyword=include_keyword,
+            deduplicate_images=deduplicate_images,
+            min_score=min_score,
+            snippet_length=snippet_length,
+            rrf_k=rrf_k,
+            text_weight=text_weight,
+            ocr_weight=ocr_weight,
+            visual_weight=visual_weight,
             keyword_weight=keyword_weight,
         )
     except ValidationError as exc:
@@ -526,6 +587,40 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         _, catalog, _ = resources()
         get_clip, visual = visual_resources()
         return _run_backend(lambda: search_images(request, get_clip, catalog, visual))
+
+    @app.post("/search/multimodal")
+    def search_unified_multimodal(request: MultimodalSearchRequest) -> MultimodalSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        get_clip, visual = visual_resources()
+        return _run_backend(
+            lambda: search_multimodal(
+                request,
+                get_encoder,
+                get_clip,
+                catalog,
+                vectors,
+                visual_store=visual,
+                keywords=keyword_store(),
+            )
+        )
+
+    @app.get("/search/multimodal")
+    def search_unified_multimodal_get(
+        request: MultimodalSearchRequest = Depends(_query_multimodal_search_request),
+    ) -> MultimodalSearchResponse:
+        get_encoder, catalog, vectors = resources()
+        get_clip, visual = visual_resources()
+        return _run_backend(
+            lambda: search_multimodal(
+                request,
+                get_encoder,
+                get_clip,
+                catalog,
+                vectors,
+                visual_store=visual,
+                keywords=keyword_store(),
+            )
+        )
 
     @app.get("/history")
     def list_search_history(

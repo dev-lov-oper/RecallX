@@ -68,7 +68,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/search/hybrid `
   -Body '{"query": "How do I recover my account?", "limit": 5}'
 ```
 
-- Use `/search` for natural-language search, `/search/keyword` for exact code/filenames, `/search/hybrid` for both, or `/search/images` to search images and screenshots visually by description.
+- Use `/search` for natural-language search, `/search/keyword` for exact code/filenames, `/search/hybrid` for both, `/search/images` for visual image search, or `/search/multimodal` to search documents, code, OCR text, and visual images together in one ranked response.
 - Add `/files` (for example `/search/hybrid/files`) to group results by file instead of showing individual snippets.
 
 ### Filter your results
