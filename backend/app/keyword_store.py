@@ -49,6 +49,8 @@ class KeywordHit:
     end_char: int
     text: str
     score: float
+    page_number: int | None = None
+    pdf_metadata: dict[str, str | int] | None = None
 
 
 def _split_camel(token: str) -> list[str]:
@@ -233,6 +235,8 @@ class KeywordChunkStore:
                 chunk_fts.start_char,
                 chunk_fts.end_char,
                 chunk_fts.content,
+                pdf_pages.page_number,
+                pdf_documents.metadata_json,
                 bm25(chunk_fts, 3.0, 2.0, 1.0, 0.5) AS rank_score,
                 files.directory_id,
                 files.relative_path,
@@ -242,6 +246,10 @@ class KeywordChunkStore:
             FROM chunk_fts
             JOIN files ON files.id = chunk_fts.file_id
             JOIN directories ON directories.id = files.directory_id
+            LEFT JOIN pdf_documents ON pdf_documents.file_id = files.id
+            LEFT JOIN pdf_pages ON pdf_pages.file_id = pdf_documents.file_id
+                AND chunk_fts.start_char >= pdf_pages.start_char
+                AND chunk_fts.start_char < pdf_pages.end_char
             WHERE {where_sql}
             ORDER BY rank_score ASC, chunk_fts.file_id ASC, chunk_fts.chunk_number ASC
             LIMIT ?
@@ -268,5 +276,7 @@ class KeywordChunkStore:
                 end_char=row["end_char"],
                 text=row["content"],
                 score=score,
+                page_number=row["page_number"],
+                pdf_metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else None,
             ))
         return hits

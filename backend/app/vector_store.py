@@ -21,7 +21,7 @@ def _id(file_id: int | str, number: int) -> str:
 
 def _metadata(chunk: TextChunk) -> dict:
     file = chunk.file
-    return {
+    metadata = {
         "file_id": chunk.file_id, "chunk_number": chunk.chunk_number,
         "path": str(file.path), "relative_path": str(file.relative_path),
         "kind": file.kind, "extension": file.extension, "size_bytes": file.size_bytes,
@@ -29,6 +29,9 @@ def _metadata(chunk: TextChunk) -> dict:
         "end_char": chunk.end_char, "extraction_status": chunk.extraction_status,
         "encoding": chunk.encoding or "",
     }
+    if chunk.page_number is not None:
+        metadata.update(page_number=chunk.page_number, pdf_metadata=json.dumps(chunk.pdf_metadata))
+    return metadata
 
 
 def _restore_chunk(document: str, metadata: dict) -> TextChunk:
@@ -40,6 +43,8 @@ def _restore_chunk(document: str, metadata: dict) -> TextChunk:
         file_id=metadata["file_id"], file=file, chunk_number=metadata["chunk_number"],
         start_char=metadata["start_char"], end_char=metadata["end_char"], text=document,
         encoding=metadata["encoding"] or None, extraction_status=metadata["extraction_status"],
+        page_number=metadata.get("page_number"),
+        pdf_metadata=json.loads(metadata["pdf_metadata"]) if "pdf_metadata" in metadata else None,
     )
 
 

@@ -30,6 +30,13 @@ python -m backend.index "C:\Projects\MyNotes" --project "MyNotes"
 - Re-run anytime to update—only new or changed files are processed.
 - Add `--offline` after the first run to use the locally cached AI model without internet access.
 
+PDFs in selected folders are indexed by physical page. PDF results include a
+one-based `page_number` and `pdf_metadata` with the page count and available
+document properties such as title and author. Use `"extension": ".pdf"` to
+limit a search to PDFs. Blank pages retain their place in the numbering.
+Pages containing only scanned images need OCR to become searchable.
+Password-protected or unreadable PDFs produce a per-file error and indexing continues.
+
 ### 3. Start RecallX
 
 ```powershell

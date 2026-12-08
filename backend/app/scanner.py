@@ -70,12 +70,12 @@ def _walk(root, directory, fd, files, strict):
                         _walk(root, path, child_fd, files, strict)
                 elif stat.S_ISREG(info.st_mode):
                     extension = path.suffix.casefold()
-                    if extension not in TEXT and extension not in SOURCE:
+                    if extension not in TEXT and extension not in SOURCE and extension != ".pdf":
                         continue
                     if name.split(".", 1)[0] in PRIVATE_NAMES:
                         continue
                     files.append(ScannedFile(path, path.relative_to(root),
-                                             "text" if extension in TEXT else "source",
+                                             "source" if extension in SOURCE else "text",
                                              extension, info.st_size, info.st_mtime_ns))
             except (PermissionError, FileNotFoundError, NotADirectoryError):
                 # A descendant may disappear or become inaccessible during discovery.

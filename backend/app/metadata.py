@@ -31,6 +31,17 @@ CREATE TABLE IF NOT EXISTS files (
     error TEXT,
     UNIQUE(directory_id, path_key)
 );
+CREATE TABLE IF NOT EXISTS pdf_documents (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    metadata_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pdf_pages (
+    file_id TEXT NOT NULL REFERENCES pdf_documents(file_id) ON DELETE CASCADE,
+    start_char INTEGER NOT NULL,
+    end_char INTEGER NOT NULL,
+    page_number INTEGER NOT NULL,
+    PRIMARY KEY(file_id, start_char)
+);
 """
 
 

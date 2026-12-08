@@ -1,18 +1,11 @@
 """Extract searchable text from files discovered by the directory scanner."""
 
 import codecs
-from dataclasses import dataclass
-from typing import Literal
+from .extraction_types import ExtractionResult
+from .pdf_extractor import extract_pdf
 
 from .filesystem import read_regular_file
 from .scanner import SOURCE, TEXT, ScannedFile
-
-
-@dataclass(frozen=True)
-class ExtractionResult:
-    status: Literal["ok", "partial", "empty", "unreadable", "binary", "unsupported"]
-    text: str = ""
-    encoding: str | None = None
 
 
 def _extract_text(data: bytes) -> ExtractionResult:
@@ -43,6 +36,7 @@ def _extract_text(data: bytes) -> ExtractionResult:
 # These formats are already readable as text. Preserve Markdown syntax, code
 # indentation, and line endings so later chunking can refer to original lines.
 _EXTRACTORS = dict.fromkeys(TEXT | SOURCE, _extract_text)
+_EXTRACTORS[".pdf"] = extract_pdf
 
 
 def extract_bytes(file: ScannedFile, data: bytes) -> ExtractionResult:

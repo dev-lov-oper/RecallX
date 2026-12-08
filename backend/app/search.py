@@ -27,7 +27,7 @@ from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
 
 SUPPORTED_KINDS = ("text", "source")
-SUPPORTED_EXTENSIONS = TEXT | SOURCE
+SUPPORTED_EXTENSIONS = TEXT | SOURCE | {".pdf"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -310,6 +310,8 @@ class HighlightSpan(BaseModel):
 
 
 class SearchResult(BaseModel):
+    page_number: int | None = None
+    pdf_metadata: dict[str, str | int] | None = None
     file_id: str
     directory_id: int
     project: str
@@ -341,6 +343,8 @@ class PaginatedSearchResponse(BaseModel):
 
 
 class FileChunkMatch(BaseModel):
+    page_number: int | None = None
+    pdf_metadata: dict[str, str | int] | None = None
     chunk_number: int
     start_char: int
     end_char: int
@@ -425,9 +429,12 @@ def _build_search_result(
     score: float,
     query: str,
     snippet_config: SnippetConfig,
+    page_number: int | None,
+    pdf_metadata: dict | None,
 ) -> SearchResult:
     contextual = generate_snippet(text, query, base_char=start_char, config=snippet_config)
     return SearchResult(
+        page_number=page_number, pdf_metadata=pdf_metadata,
         file_id=file_id,
         directory_id=directory_id,
         project=project,
@@ -460,6 +467,7 @@ def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> Searc
         kind=chunk.file.kind,
         extension=chunk.file.extension,
         modified_ns=row["modified_ns"],
+        page_number=chunk.page_number, pdf_metadata=chunk.pdf_metadata,
         chunk_number=chunk.chunk_number,
         start_char=chunk.start_char,
         end_char=chunk.end_char,
@@ -481,6 +489,7 @@ def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetC
         kind=hit.kind,
         extension=hit.extension,
         modified_ns=hit.modified_ns,
+        page_number=hit.page_number, pdf_metadata=hit.pdf_metadata,
         chunk_number=hit.chunk_number,
         start_char=hit.start_char,
         end_char=hit.end_char,
@@ -602,6 +611,7 @@ def _to_file_result(group) -> FileSearchResult:
         matched_chunks=len(group.chunks),
         chunks=[
             FileChunkMatch(
+                page_number=chunk.page_number, pdf_metadata=chunk.pdf_metadata,
                 chunk_number=chunk.chunk_number,
                 start_char=chunk.start_char,
                 end_char=chunk.end_char,

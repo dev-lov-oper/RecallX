@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .extractors import ExtractionResult
+from .extraction_types import ExtractionResult, PageSpan
 from .scanner import ScannedFile
 
 
@@ -17,6 +17,8 @@ class TextChunk:
     text: str
     encoding: str | None
     extraction_status: str
+    page_number: int | None = None
+    pdf_metadata: dict[str, str | int] | None = None
 
 
 def chunk_text(
@@ -40,18 +42,19 @@ def chunk_text(
         return
 
     text = extraction.text
-    starts = range(0, len(text), chunk_size - overlap)
-    for number, start in enumerate(starts, 1):
-        end = min(start + chunk_size, len(text))
-        yield TextChunk(
-            file_id=file_id,
-            file=file,
-            chunk_number=number,
-            start_char=start,
-            end_char=end,
-            text=text[start:end],
-            encoding=extraction.encoding,
-            extraction_status=extraction.status,
-        )
-        if end == len(text):
-            break
+    number = 0
+    for span in extraction.pages or (PageSpan(1, 0, len(text)),):
+        if extraction.pages and not text[span.start:span.end].strip():
+            continue
+        for start in range(span.start, span.end, chunk_size - overlap):
+            end = min(start + chunk_size, span.end)
+            number += 1
+            yield TextChunk(
+                file_id=file_id, file=file, chunk_number=number, start_char=start,
+                end_char=end, text=text[start:end], encoding=extraction.encoding,
+                extraction_status=extraction.status,
+                page_number=span.number if extraction.pages else None,
+                pdf_metadata=extraction.pdf_metadata,
+            )
+            if end == span.end:
+                break

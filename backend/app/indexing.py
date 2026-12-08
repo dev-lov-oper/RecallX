@@ -1,6 +1,7 @@
 """Index one explicitly selected directory using SQLite as the indexing catalog."""
 
 from collections.abc import Callable
+import json
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -32,11 +33,17 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
         error = None
         status = "removed"
         try:
+            db.execute("DELETE FROM pdf_documents WHERE file_id=?", (file_id,))
             if file is not None:
                 extraction = extract_bytes(file, data)
                 if extraction.status not in ("ok", "partial", "empty", "binary"):
                     raise ValueError(f"Extraction returned {extraction.status}")
                 status = extraction.status if extraction.status in ("empty", "binary") else "indexed"
+                if extraction.pdf_metadata is not None:
+                    db.execute("INSERT INTO pdf_documents VALUES (?,?)",
+                               (file_id, json.dumps(extraction.pdf_metadata)))
+                    db.executemany("INSERT INTO pdf_pages(file_id,start_char,end_char,page_number) VALUES (?,?,?,?)",
+                                   ((file_id, p.start, p.end, p.number) for p in extraction.pages))
             vectors.delete_file(file_id)
             if keywords is not None:
                 keywords.delete_file(file_id, db=db)
