@@ -142,7 +142,7 @@ class VisualStoreTest(TestCase):
 
         dups = reopened.find_duplicates()
         self.assertEqual(list(dups.keys()), ["hash-same"])
-        self.assertEqual([r.file_id for r in dups["hash-same"]], ["f-2", "f-1"])
+        self.assertEqual([r.file_id for r in dups["hash-same"]], ["f-1", "f-2"])
 
         deduped = reopened.search(_basis_512(5), limit=5, deduplicate=True)
         self.assertEqual([h.record.file_id for h in deduped], ["f-1", "f-3"])

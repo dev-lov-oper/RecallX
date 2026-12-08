@@ -26,6 +26,8 @@ from .search import (
     ProjectsResponse,
     SearchRequest,
     SearchResponse,
+    VisualSearchRequest,
+    VisualSearchResponse,
     HighlightSpan,
     _normalize_projects,
     hybrid_search,
@@ -34,6 +36,7 @@ from .search import (
     keyword_search_files,
     search,
     search_files,
+    search_images,
     search_paginated,
 )
 from .vector_store import TextChunkStore
@@ -101,6 +104,40 @@ def _query_search_request(
             rrf_k=rrf_k,
             semantic_weight=semantic_weight,
             keyword_weight=keyword_weight,
+        )
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+
+
+def _query_visual_search_request(
+    query: str = Query(...),
+    limit: int = Query(default=5),
+    offset: int = Query(default=0),
+    project: list[str] | None = Query(default=None),
+    extension: list[str] | None = Query(default=None),
+    directory: list[str] | None = Query(default=None),
+    modified_after: str | None = Query(default=None),
+    modified_before: str | None = Query(default=None),
+    min_score: float | None = Query(default=None),
+    deduplicate: bool = Query(default=True),
+) -> VisualSearchRequest:
+    parsed_projects = (
+        None if project is None else _collapse_query_param([_parse_query_int_or_str(p) for p in project])
+    )
+    parsed_after = None if modified_after is None else _parse_query_int_or_str(modified_after)
+    parsed_before = None if modified_before is None else _parse_query_int_or_str(modified_before)
+    try:
+        return VisualSearchRequest(
+            query=query,
+            limit=limit,
+            offset=offset,
+            project=parsed_projects,
+            extension=_collapse_query_param(extension),
+            directory=_collapse_query_param(directory),
+            modified_after=parsed_after,
+            modified_before=parsed_before,
+            min_score=min_score,
+            deduplicate=deduplicate,
         )
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
@@ -475,6 +512,20 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         request: SearchRequest = Depends(_query_search_request),
     ) -> FileSearchResponse:
         return _run_backend(lambda: execute_search(request, mode="hybrid", grouped=True))
+
+    @app.post("/search/images")
+    def search_visual_images(request: VisualSearchRequest) -> VisualSearchResponse:
+        _, catalog, _ = resources()
+        get_clip, visual = visual_resources()
+        return _run_backend(lambda: search_images(request, get_clip, catalog, visual))
+
+    @app.get("/search/images")
+    def search_visual_images_get(
+        request: VisualSearchRequest = Depends(_query_visual_search_request),
+    ) -> VisualSearchResponse:
+        _, catalog, _ = resources()
+        get_clip, visual = visual_resources()
+        return _run_backend(lambda: search_images(request, get_clip, catalog, visual))
 
     @app.get("/history")
     def list_search_history(

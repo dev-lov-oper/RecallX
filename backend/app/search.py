@@ -9,6 +9,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator, model_validator
 
+from .clip_embeddings import ClipEmbedder
 from .embeddings import TextEmbedder
 from .extraction_types import DocxBlock
 from .files import UnsafeFilePathError, resolve_catalog_path
@@ -26,6 +27,7 @@ from .ranking import (
 from .scanner import IMAGE, SOURCE, TEXT
 from .snippets import SnippetConfig, generate_snippet
 from .vector_store import TextChunkStore
+from .visual_store import VisualImageStore, VisualSearchHit
 
 SUPPORTED_KINDS = ("text", "source", "image")
 SUPPORTED_EXTENSIONS = TEXT | SOURCE | IMAGE | {".pdf", ".docx"}
@@ -223,33 +225,18 @@ def _build_chroma_where(
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
-class SearchRequest(BaseModel):
-    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-    limit: int = Field(default=5, ge=1, le=100, strict=True)
-    offset: int = Field(default=0, ge=0, le=100_000, strict=True)
+def _validate_non_bool_float(value):
+    if isinstance(value, bool):
+        raise ValueError("numeric field must be a number, not a boolean")
+    return value
+
+
+class _FilterFieldsMixin(BaseModel):
     project: StrictInt | StrictStr | list[StrictInt | StrictStr] | None = None
-    file_type: StrictStr | list[StrictStr] | None = None
     extension: StrictStr | list[StrictStr] | None = None
-    category: StrictStr | list[StrictStr] | None = None
     directory: StrictStr | list[StrictStr] | None = None
     modified_after: StrictInt | StrictStr | None = None
     modified_before: StrictInt | StrictStr | None = None
-    group_by_file: bool = Field(default=False, strict=True)
-    max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
-    min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
-    ranking_strategy: RankingStrategy | None = None
-    snippet_length: int = Field(default=320, ge=40, le=1000, strict=True)
-    fusion_strategy: FusionStrategy = "rrf"
-    rrf_k: int = Field(default=60, ge=1, le=1000, strict=True)
-    semantic_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
-    keyword_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
-
-    @field_validator("min_score", "semantic_weight", "keyword_weight", mode="before")
-    @classmethod
-    def _validate_non_bool_float(cls, value):
-        if isinstance(value, bool):
-            raise ValueError("numeric field must be a number, not a boolean")
-        return value
 
     @field_validator("project", mode="before")
     @classmethod
@@ -257,22 +244,10 @@ class SearchRequest(BaseModel):
         _normalize_projects(value)
         return value
 
-    @field_validator("file_type", mode="before")
-    @classmethod
-    def _validate_file_type(cls, value):
-        _normalize_file_types(value)
-        return value
-
     @field_validator("extension", mode="before")
     @classmethod
     def _validate_extension(cls, value):
         _normalize_extensions(value)
-        return value
-
-    @field_validator("category", mode="before")
-    @classmethod
-    def _validate_category(cls, value):
-        _normalize_categories(value)
         return value
 
     @field_validator("directory", mode="before")
@@ -294,14 +269,65 @@ class SearchRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_modified_range(self):
+    def _validate_modified_order(self):
         after_ns = _parse_modified_timestamp(self.modified_after, end_of_day=False, label="modified_after")
         before_ns = _parse_modified_timestamp(self.modified_before, end_of_day=True, label="modified_before")
         if after_ns is not None and before_ns is not None and after_ns > before_ns:
             raise ValueError("modified_after must not be later than modified_before")
+        return self
+
+
+class SearchRequest(_FilterFieldsMixin):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    limit: int = Field(default=5, ge=1, le=100, strict=True)
+    offset: int = Field(default=0, ge=0, le=100_000, strict=True)
+    file_type: StrictStr | list[StrictStr] | None = None
+    category: StrictStr | list[StrictStr] | None = None
+    group_by_file: bool = Field(default=False, strict=True)
+    max_chunks_per_file: int | None = Field(default=None, ge=1, le=100, strict=True)
+    min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    ranking_strategy: RankingStrategy | None = None
+    snippet_length: int = Field(default=320, ge=40, le=1000, strict=True)
+    fusion_strategy: FusionStrategy = "rrf"
+    rrf_k: int = Field(default=60, ge=1, le=1000, strict=True)
+    semantic_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    keyword_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
+
+    @field_validator("min_score", "semantic_weight", "keyword_weight", mode="before")
+    @classmethod
+    def _check_non_bool_float(cls, value):
+        return _validate_non_bool_float(value)
+
+    @field_validator("file_type", mode="before")
+    @classmethod
+    def _validate_file_type(cls, value):
+        _normalize_file_types(value)
+        return value
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, value):
+        _normalize_categories(value)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_hybrid_weights(self):
         if self.semantic_weight + self.keyword_weight <= 0.0:
             raise ValueError("semantic_weight + keyword_weight must be positive")
         return self
+
+
+class VisualSearchRequest(_FilterFieldsMixin):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    limit: int = Field(default=5, ge=1, le=100, strict=True)
+    offset: int = Field(default=0, ge=0, le=100_000, strict=True)
+    min_score: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    deduplicate: bool = Field(default=True, strict=True)
+
+    @field_validator("min_score", mode="before")
+    @classmethod
+    def _check_min_score(cls, value):
+        return _validate_non_bool_float(value)
 
 
 class HighlightSpan(BaseModel):
@@ -402,6 +428,35 @@ class ProjectsResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     indexed_chunks: int
+
+
+class VisualSearchResult(BaseModel):
+    file_id: str
+    directory_id: int
+    project_id: int
+    project: str
+    path: str
+    file_uri: str
+    relative_path: str
+    file_name: str
+    kind: str
+    extension: str
+    format: str
+    width: int
+    height: int
+    dimensions: str
+    size_bytes: int
+    modified_ns: int
+    sha256: str
+    duplicate_of: str | None = None
+    score: float
+
+
+class VisualSearchResponse(BaseModel):
+    results: list[VisualSearchResult]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
@@ -865,3 +920,96 @@ def search_files(request: SearchRequest, get_encoder: Callable[[], TextEmbedder]
         offset=request.offset,
         has_more=has_more,
     )
+
+
+def _visual_hit_to_result(hit: VisualSearchHit, row) -> VisualSearchResult:
+    rec = hit.record
+    safe_path = resolve_catalog_path(row["root_path"], row["relative_path"], require_absolute_root=False)
+    return VisualSearchResult(
+        file_id=row["id"],
+        directory_id=row["directory_id"],
+        project_id=row["directory_id"],
+        project=_row_project(row),
+        path=str(safe_path),
+        file_uri=safe_path.as_uri() if safe_path.is_absolute() else str(safe_path),
+        relative_path=row["relative_path"],
+        file_name=safe_path.name,
+        kind="image",
+        extension=rec.extension,
+        format=rec.image_format,
+        width=rec.width,
+        height=rec.height,
+        dimensions=f"{rec.width}x{rec.height}",
+        size_bytes=rec.size_bytes,
+        modified_ns=row["modified_ns"],
+        sha256=rec.sha256,
+        duplicate_of=rec.duplicate_of,
+        score=1.0 - hit.distance,
+    )
+
+
+def search_images(
+    request: VisualSearchRequest,
+    get_clip_encoder: Callable[[], ClipEmbedder],
+    catalog: MetadataStore,
+    visual_store: VisualImageStore,
+) -> VisualSearchResponse:
+    """Convert a natural-language query to a CLIP embedding and retrieve images from image_visual."""
+    count = visual_store.count()
+    if not count:
+        return VisualSearchResponse(results=[], limit=request.limit, offset=request.offset, has_more=False)
+
+    projects = _normalize_projects(request.project)
+    directories = _normalize_directories(request.directory)
+    extensions = _normalize_extensions(request.extension)
+    modified_after_ns = _parse_modified_timestamp(request.modified_after, end_of_day=False, label="modified_after")
+    modified_before_ns = _parse_modified_timestamp(request.modified_before, end_of_day=True, label="modified_before")
+    file_ids = None
+    if projects is not None or directories is not None:
+        file_ids = catalog.filter_file_ids(projects=projects or (), directories=directories or ())
+        if not file_ids:
+            return VisualSearchResponse(results=[], limit=request.limit, offset=request.offset, has_more=False)
+
+    where = _build_chroma_where(
+        file_ids=file_ids,
+        file_types=None,
+        extensions=extensions,
+        categories=None,
+        modified_after_ns=modified_after_ns,
+        modified_before_ns=modified_before_ns,
+    )
+    query_vector = get_clip_encoder().embed_query(request.query)
+    needed = request.offset + request.limit + 1
+    candidates = min(max(needed * 2, 20), count)
+
+    while True:
+        hits = visual_store.search(
+            query_vector,
+            limit=candidates,
+            where=where,
+            deduplicate=request.deduplicate,
+        )
+        files = catalog.indexed_files(hit.record.file_id for hit in hits) if hits else {}
+        results: list[VisualSearchResult] = []
+        for hit in hits:
+            score = 1.0 - hit.distance
+            if request.min_score is not None and score < request.min_score:
+                continue
+            row = files.get(hit.record.file_id)
+            if row is None or hit.record.modified_ns != row["modified_ns"]:
+                continue
+            try:
+                results.append(_visual_hit_to_result(hit, row))
+            except UnsafeFilePathError:
+                continue
+
+        below_min = bool(hits and request.min_score is not None and (1.0 - hits[-1].distance) < request.min_score)
+        if len(results) >= needed or candidates >= count or len(hits) < candidates or below_min:
+            page, has_more = _paginate(results, request)
+            return VisualSearchResponse(
+                results=page,
+                limit=request.limit,
+                offset=request.offset,
+                has_more=has_more,
+            )
+        candidates = min(2 * candidates, count)

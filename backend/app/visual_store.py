@@ -178,7 +178,10 @@ class VisualImageStore:
         for record in self.list_records():
             by_hash[record.sha256].append(record)
         return {
-            digest: sorted(group, key=lambda rec: (rec.directory_id, rec.relative_path))
+            digest: sorted(
+                group,
+                key=lambda rec: (rec.duplicate_of is not None, rec.directory_id, rec.relative_path, rec.file_id),
+            )
             for digest, group in by_hash.items()
             if len(group) > 1
         }
@@ -212,7 +215,15 @@ class VisualImageStore:
             VisualSearchHit(_restore_record(meta), distance)
             for meta, distance in zip(rows["metadatas"][0], rows["distances"][0], strict=True)
         ]
-        hits.sort(key=lambda hit: (hit.distance, hit.record.directory_id, hit.record.file_id))
+        hits.sort(
+            key=lambda hit: (
+                hit.distance,
+                hit.record.duplicate_of is not None,
+                hit.record.directory_id,
+                hit.record.relative_path,
+                hit.record.file_id,
+            )
+        )
         if not deduplicate:
             return hits[:limit]
         unique: list[VisualSearchHit] = []
