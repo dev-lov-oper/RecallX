@@ -46,6 +46,7 @@ _KIND_TO_RESULT_TYPE: dict[str, ResultType] = {
     "image": "image",
 }
 _ALLOWED_COLLECTIONS = frozenset({"text_chunks", "image_ocr", "image_visual", "keyword"})
+_MIN_VECTOR_SIGNAL = 0.15
 
 
 def _normalize_result_types(value) -> list[str] | None:
@@ -468,9 +469,10 @@ def _fuse_multimodal_lanes(
             seen_keys.add(key)
             rank += 1
             raw_score = candidate["raw_score"]
-            # Avoid letting zero/negative-similarity tail candidates from one lane
-            # outrank genuine positive matches in another modality.
-            effective_weight = weight if raw_score > 0.0 else weight * 1e-4
+            # Avoid letting weak noise candidates from a dense vector lane outrank
+            # genuine matches in another modality, while keeping exact keyword hits eligible.
+            min_signal = 0.0 if source_name == "keyword" else _MIN_VECTOR_SIGNAL
+            effective_weight = weight if raw_score >= min_signal and raw_score > 0.0 else weight * 1e-4
             contribution = effective_weight / (rrf_k + rank)
             entry = merged.get(key)
             if entry is None:
@@ -505,7 +507,15 @@ def _fuse_multimodal_lanes(
                 score=score,
             )
         )
-    results.sort(key=lambda item: (-item.score, item.directory_id, item.file_id, item.chunk_number or 0))
+    results.sort(
+        key=lambda item: (
+            -round(item.score, 12),
+            -max(item.source_scores.values(), default=0.0),
+            item.directory_id,
+            item.file_id,
+            item.chunk_number or 0,
+        )
+    )
     return results
 
 

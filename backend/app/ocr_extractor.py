@@ -50,7 +50,7 @@ def _iter_recognized_lines(prediction) -> list[tuple[str, float]]:
             continue
         for raw_text, raw_score in zip(texts, scores, strict=False):
             text = str(raw_text).strip()
-            if not text:
+            if not text or not any(ch.isalnum() for ch in text):
                 continue
             try:
                 score = float(raw_score)

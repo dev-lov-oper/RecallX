@@ -238,4 +238,5 @@ class VisualImageStore:
         return unique
 
     def delete_file(self, file_id: str) -> None:
-        self._collection.delete(ids=[file_id])
+        if self._collection.count():
+            self._collection.delete(ids=[file_id])

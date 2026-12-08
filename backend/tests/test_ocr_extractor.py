@@ -165,6 +165,14 @@ class OcrExtractorTests(unittest.TestCase):
         self.assertEqual(all_low.status, "empty")
         self.assertEqual(all_low.ocr_lines, ())
 
+        symbol_only = extract_ocr(
+            raw,
+            image_path=self.root / "shape.png",
+            engine=_StubOcrEngine([("■", 0.95), ("●", 0.88), ("---", 0.91)]),
+        )
+        self.assertEqual(symbol_only.status, "empty")
+        self.assertEqual(symbol_only.ocr_lines, ())
+
     def test_extract_file_and_chunking_preserve_ocr_confidence_and_metadata(self):
         img_path = self.root / "diagram.png"
         raw = _make_image_bytes("PNG")

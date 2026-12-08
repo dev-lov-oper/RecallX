@@ -229,11 +229,20 @@ class TextChunkStore:
         hits.sort(key=lambda hit: (hit.distance, str(hit.chunk.file_id), hit.chunk.chunk_number))
         return hits[:limit]
 
+    def _delete_where_present(self, collection, file_id: int | str) -> None:
+        if collection.count() == 0:
+            return
+        rows = collection.get(where={"file_id": file_id}, include=[])
+        if rows["ids"]:
+            collection.delete(ids=rows["ids"])
+
     def delete(self, file_id: int | str, chunk_number: int) -> None:
         record_id = _id(file_id, chunk_number)
-        self._collection.delete(ids=[record_id])
-        self._ocr_collection.delete(ids=[record_id])
+        if self._collection.count():
+            self._collection.delete(ids=[record_id])
+        if self._ocr_collection.count():
+            self._ocr_collection.delete(ids=[record_id])
 
     def delete_file(self, file_id: int | str) -> None:
-        self._collection.delete(where={"file_id": file_id})
-        self._ocr_collection.delete(where={"file_id": file_id})
+        self._delete_where_present(self._collection, file_id)
+        self._delete_where_present(self._ocr_collection, file_id)
