@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -33,12 +33,18 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
         error = None
         status = "removed"
         try:
+            db.execute("DELETE FROM docx_documents WHERE file_id=?", (file_id,))
             db.execute("DELETE FROM pdf_documents WHERE file_id=?", (file_id,))
             if file is not None:
                 extraction = extract_bytes(file, data)
                 if extraction.status not in ("ok", "partial", "empty", "binary"):
                     raise ValueError(f"Extraction returned {extraction.status}")
                 status = extraction.status if extraction.status in ("empty", "binary") else "indexed"
+                if extraction.docx_metadata is not None:
+                    db.execute("INSERT INTO docx_documents(file_id,metadata_json) VALUES (?,?)",
+                               (file_id, json.dumps(extraction.docx_metadata)))
+                    db.executemany("INSERT INTO docx_blocks(file_id,start_char,end_char,block_json) VALUES (?,?,?,?)",
+                                   ((file_id, b.start, b.end, json.dumps(asdict(b))) for b in extraction.docx_blocks))
                 if extraction.pdf_metadata is not None:
                     db.execute("INSERT INTO pdf_documents VALUES (?,?)",
                                (file_id, json.dumps(extraction.pdf_metadata)))

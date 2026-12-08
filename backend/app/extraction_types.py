@@ -10,6 +10,17 @@ class PageSpan:
 
 
 @dataclass(frozen=True)
+class DocxBlock:
+    kind: Literal["paragraph", "heading", "table_row"]
+    start: int
+    end: int
+    heading_path: list[str]
+    heading_level: int | None = None
+    table_number: int | None = None
+    row_number: int | None = None
+
+
+@dataclass(frozen=True)
 class ExtractionResult:
     status: Literal["ok", "partial", "empty", "unreadable", "binary", "unsupported",
                     "encrypted", "corrupt"]
@@ -17,3 +28,5 @@ class ExtractionResult:
     encoding: str | None = None
     pages: tuple[PageSpan, ...] = ()
     pdf_metadata: dict[str, str | int] | None = None
+    docx_blocks: tuple[DocxBlock, ...] = ()
+    docx_metadata: dict[str, str | int] | None = None

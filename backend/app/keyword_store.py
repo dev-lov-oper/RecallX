@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .chunking import TextChunk
+from .extraction_types import DocxBlock
 from .scanner import ScannedFile
 
 _FTS_SCHEMA = """
@@ -51,6 +52,8 @@ class KeywordHit:
     score: float
     page_number: int | None = None
     pdf_metadata: dict[str, str | int] | None = None
+    docx_block: DocxBlock | None = None
+    docx_metadata: dict[str, str | int] | None = None
 
 
 def _split_camel(token: str) -> list[str]:
@@ -235,6 +238,8 @@ class KeywordChunkStore:
                 chunk_fts.start_char,
                 chunk_fts.end_char,
                 chunk_fts.content,
+                docx_blocks.block_json,
+                docx_documents.metadata_json AS docx_metadata_json,
                 pdf_pages.page_number,
                 pdf_documents.metadata_json,
                 bm25(chunk_fts, 3.0, 2.0, 1.0, 0.5) AS rank_score,
@@ -246,6 +251,10 @@ class KeywordChunkStore:
             FROM chunk_fts
             JOIN files ON files.id = chunk_fts.file_id
             JOIN directories ON directories.id = files.directory_id
+            LEFT JOIN docx_documents ON docx_documents.file_id = files.id
+            LEFT JOIN docx_blocks ON docx_blocks.file_id = docx_documents.file_id
+                AND chunk_fts.start_char >= docx_blocks.start_char
+                AND chunk_fts.start_char < docx_blocks.end_char
             LEFT JOIN pdf_documents ON pdf_documents.file_id = files.id
             LEFT JOIN pdf_pages ON pdf_pages.file_id = pdf_documents.file_id
                 AND chunk_fts.start_char >= pdf_pages.start_char
@@ -277,6 +286,8 @@ class KeywordChunkStore:
                 text=row["content"],
                 score=score,
                 page_number=row["page_number"],
+                docx_block=DocxBlock(**json.loads(row["block_json"])) if row["block_json"] else None,
+                docx_metadata=json.loads(row["docx_metadata_json"]) if row["docx_metadata_json"] else None,
                 pdf_metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else None,
             ))
         return hits

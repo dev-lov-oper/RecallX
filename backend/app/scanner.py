@@ -60,6 +60,8 @@ def _walk(root, directory, fd, files, strict):
             name = entry.name.casefold()
             if name.startswith(".") or name in EXCLUDED:
                 continue
+            if name.startswith("~$") and name.endswith(".docx"):
+                continue
             path = directory / entry.name
             try:
                 info = entry.stat(follow_symlinks=False)
@@ -70,7 +72,7 @@ def _walk(root, directory, fd, files, strict):
                         _walk(root, path, child_fd, files, strict)
                 elif stat.S_ISREG(info.st_mode):
                     extension = path.suffix.casefold()
-                    if extension not in TEXT and extension not in SOURCE and extension != ".pdf":
+                    if extension not in TEXT and extension not in SOURCE and extension not in (".pdf", ".docx"):
                         continue
                     if name.split(".", 1)[0] in PRIVATE_NAMES:
                         continue

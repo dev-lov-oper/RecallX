@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .extraction_types import ExtractionResult, PageSpan
+from .extraction_types import DocxBlock, ExtractionResult, PageSpan
 from .scanner import ScannedFile
 
 
@@ -19,6 +19,8 @@ class TextChunk:
     extraction_status: str
     page_number: int | None = None
     pdf_metadata: dict[str, str | int] | None = None
+    docx_block: DocxBlock | None = None
+    docx_metadata: dict[str, str | int] | None = None
 
 
 def chunk_text(
@@ -43,8 +45,8 @@ def chunk_text(
 
     text = extraction.text
     number = 0
-    for span in extraction.pages or (PageSpan(1, 0, len(text)),):
-        if extraction.pages and not text[span.start:span.end].strip():
+    for span in extraction.docx_blocks or extraction.pages or (PageSpan(1, 0, len(text)),):
+        if (extraction.pages or extraction.docx_blocks) and not text[span.start:span.end].strip():
             continue
         for start in range(span.start, span.end, chunk_size - overlap):
             end = min(start + chunk_size, span.end)
@@ -55,6 +57,8 @@ def chunk_text(
                 extraction_status=extraction.status,
                 page_number=span.number if extraction.pages else None,
                 pdf_metadata=extraction.pdf_metadata,
+                docx_block=span if isinstance(span, DocxBlock) else None,
+                docx_metadata=extraction.docx_metadata,
             )
             if end == span.end:
                 break

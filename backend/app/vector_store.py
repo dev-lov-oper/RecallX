@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import batched
 from math import isfinite
 from pathlib import Path
@@ -10,6 +10,7 @@ from pathlib import Path
 import chromadb
 
 from .chunking import TextChunk
+from .extraction_types import DocxBlock
 from .embeddings import MODEL_ID, MODEL_REVISION, EmbeddedChunk
 from .scanner import ScannedFile
 
@@ -31,6 +32,9 @@ def _metadata(chunk: TextChunk) -> dict:
     }
     if chunk.page_number is not None:
         metadata.update(page_number=chunk.page_number, pdf_metadata=json.dumps(chunk.pdf_metadata))
+    if chunk.docx_block is not None:
+        metadata.update(docx_block=json.dumps(asdict(chunk.docx_block)),
+                        docx_metadata=json.dumps(chunk.docx_metadata))
     return metadata
 
 
@@ -44,6 +48,8 @@ def _restore_chunk(document: str, metadata: dict) -> TextChunk:
         start_char=metadata["start_char"], end_char=metadata["end_char"], text=document,
         encoding=metadata["encoding"] or None, extraction_status=metadata["extraction_status"],
         page_number=metadata.get("page_number"),
+        docx_block=DocxBlock(**json.loads(metadata["docx_block"])) if "docx_block" in metadata else None,
+        docx_metadata=json.loads(metadata["docx_metadata"]) if "docx_metadata" in metadata else None,
         pdf_metadata=json.loads(metadata["pdf_metadata"]) if "pdf_metadata" in metadata else None,
     )
 

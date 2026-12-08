@@ -1,6 +1,7 @@
 """Extract searchable text from files discovered by the directory scanner."""
 
 import codecs
+from .docx_extractor import extract_docx
 from .extraction_types import ExtractionResult
 from .pdf_extractor import extract_pdf
 
@@ -37,6 +38,7 @@ def _extract_text(data: bytes) -> ExtractionResult:
 # indentation, and line endings so later chunking can refer to original lines.
 _EXTRACTORS = dict.fromkeys(TEXT | SOURCE, _extract_text)
 _EXTRACTORS[".pdf"] = extract_pdf
+_EXTRACTORS[".docx"] = extract_docx
 
 
 def extract_bytes(file: ScannedFile, data: bytes) -> ExtractionResult:

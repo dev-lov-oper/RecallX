@@ -37,6 +37,11 @@ limit a search to PDFs. Blank pages retain their place in the numbering.
 Pages containing only scanned images need OCR to become searchable.
 Password-protected or unreadable PDFs produce a per-file error and indexing continues.
 
+Word (`.docx`) files are indexed in body order. Each result carries the enclosing
+heading path and the paragraph, heading or table row it came from. Table and row
+numbers start at one. Results also include available Word core properties, such as
+title, author and modification date. Use `"extension": ".docx"` to search Word files.
+
 ### 3. Start RecallX
 
 ```powershell
