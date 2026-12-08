@@ -312,7 +312,7 @@ class HighlightSpan(BaseModel):
 
 class SearchResult(BaseModel):
     page_number: int | None = None
-    pdf_metadata: dict[str, str | int] | None = None
+    pdf_metadata: dict[str, str | int | float] | None = None
     docx_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
     ocr_confidence: float | None = None
@@ -349,7 +349,7 @@ class PaginatedSearchResponse(BaseModel):
 
 class FileChunkMatch(BaseModel):
     page_number: int | None = None
-    pdf_metadata: dict[str, str | int] | None = None
+    pdf_metadata: dict[str, str | int | float] | None = None
     docx_metadata: dict[str, str | int] | None = None
     docx_block: DocxBlock | None = None
     ocr_confidence: float | None = None

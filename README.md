@@ -34,7 +34,8 @@ PDFs in selected folders are indexed by physical page. PDF results include a
 one-based `page_number` and `pdf_metadata` with the page count and available
 document properties such as title and author. Use `"extension": ".pdf"` to
 limit a search to PDFs. Blank pages retain their place in the numbering.
-Pages containing only scanned images need OCR to become searchable.
+Scanned PDF pages without extractable native text are automatically rendered and
+processed with PaddleOCR, while pages with usable native text skip OCR.
 Password-protected or unreadable PDFs produce a per-file error and indexing continues.
 
 Word (`.docx`) files are indexed in body order. Each result carries the enclosing

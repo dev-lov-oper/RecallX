@@ -49,8 +49,10 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                 if extraction.pdf_metadata is not None:
                     db.execute("INSERT INTO pdf_documents VALUES (?,?)",
                                (file_id, json.dumps(extraction.pdf_metadata)))
-                    db.executemany("INSERT INTO pdf_pages(file_id,start_char,end_char,page_number) VALUES (?,?,?,?)",
-                                   ((file_id, p.start, p.end, p.number) for p in extraction.pages))
+                    db.executemany(
+                        "INSERT INTO pdf_pages(file_id,start_char,end_char,page_number,ocr_used,ocr_confidence) VALUES (?,?,?,?,?,?)",
+                        ((file_id, p.start, p.end, p.number, int(p.ocr_used), p.ocr_confidence) for p in extraction.pages),
+                    )
                 if extraction.ocr_metadata is not None:
                     db.execute("INSERT INTO ocr_documents(file_id,metadata_json) VALUES (?,?)",
                                (file_id, json.dumps(extraction.ocr_metadata)))

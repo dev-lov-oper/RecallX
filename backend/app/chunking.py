@@ -18,7 +18,7 @@ class TextChunk:
     encoding: str | None
     extraction_status: str
     page_number: int | None = None
-    pdf_metadata: dict[str, str | int] | None = None
+    pdf_metadata: dict[str, str | int | float] | None = None
     docx_block: DocxBlock | None = None
     docx_metadata: dict[str, str | int] | None = None
     ocr_confidence: float | None = None
@@ -59,7 +59,8 @@ def chunk_text(
             ]
             ocr_confidence = (
                 round(sum(overlapping_confidences) / len(overlapping_confidences), 4)
-                if overlapping_confidences else None
+                if overlapping_confidences
+                else span.ocr_confidence if isinstance(span, PageSpan) else None
             )
             yield TextChunk(
                 file_id=file_id, file=file, chunk_number=number, start_char=start,

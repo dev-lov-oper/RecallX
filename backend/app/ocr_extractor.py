@@ -63,6 +63,32 @@ def _iter_recognized_lines(prediction) -> list[tuple[str, float]]:
     return lines
 
 
+def recognize_image_array(
+    image_array: np.ndarray,
+    *,
+    engine=None,
+    min_confidence: float = 0.0,
+) -> tuple[str, list[tuple[str, float]]]:
+    """Run PaddleOCR on an RGB numpy array, returning (status, [(text, score), ...])."""
+    if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)) or not isfinite(min_confidence):
+        raise ValueError("min_confidence must be a finite number")
+    if not 0.0 <= min_confidence <= 1.0:
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+
+    try:
+        ocr = engine if engine is not None else _get_default_engine()
+        prediction = list(ocr.predict(image_array)) if hasattr(ocr, "predict") else ocr.ocr(image_array)
+    except Exception:
+        return "unreadable", []
+
+    recognized = [
+        (line_text, score)
+        for line_text, score in _iter_recognized_lines(prediction)
+        if score >= min_confidence
+    ]
+    return ("ok" if recognized else "empty"), recognized
+
+
 def extract_ocr(
     data: bytes,
     *,
@@ -71,12 +97,12 @@ def extract_ocr(
     min_confidence: float = 0.0,
 ) -> ExtractionResult:
     """Decode PNG/JPG/JPEG/WEBP bytes and extract text lines with confidence scores."""
-    if not data:
-        return ExtractionResult("empty")
     if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)) or not isfinite(min_confidence):
         raise ValueError("min_confidence must be a finite number")
     if not 0.0 <= min_confidence <= 1.0:
         raise ValueError("min_confidence must be between 0.0 and 1.0")
+    if not data:
+        return ExtractionResult("empty")
 
     try:
         with Image.open(BytesIO(data)) as img:
@@ -91,17 +117,12 @@ def extract_ocr(
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return ExtractionResult("corrupt")
 
-    try:
-        ocr = engine if engine is not None else _get_default_engine()
-        prediction = list(ocr.predict(image_array)) if hasattr(ocr, "predict") else ocr.ocr(image_array)
-    except Exception:
+    ocr_status, recognized = recognize_image_array(
+        image_array, engine=engine, min_confidence=min_confidence
+    )
+    if ocr_status == "unreadable":
         return ExtractionResult("unreadable")
 
-    recognized = [
-        (line_text, score)
-        for line_text, score in _iter_recognized_lines(prediction)
-        if score >= min_confidence
-    ]
     base_metadata: dict[str, str | int | float] = {
         "format": img_format,
         "width": width,

@@ -51,7 +51,7 @@ class KeywordHit:
     text: str
     score: float
     page_number: int | None = None
-    pdf_metadata: dict[str, str | int] | None = None
+    pdf_metadata: dict[str, str | int | float] | None = None
     docx_block: DocxBlock | None = None
     docx_metadata: dict[str, str | int] | None = None
     ocr_confidence: float | None = None
@@ -245,12 +245,15 @@ class KeywordChunkStore:
                 pdf_pages.page_number,
                 pdf_documents.metadata_json,
                 ocr_documents.metadata_json AS ocr_metadata_json,
-                (
-                    SELECT AVG(ocr_lines.confidence)
-                    FROM ocr_lines
-                    WHERE ocr_lines.file_id = files.id
-                        AND ocr_lines.end_char > chunk_fts.start_char
-                        AND ocr_lines.start_char < chunk_fts.end_char
+                COALESCE(
+                    (
+                        SELECT AVG(ocr_lines.confidence)
+                        FROM ocr_lines
+                        WHERE ocr_lines.file_id = files.id
+                            AND ocr_lines.end_char > chunk_fts.start_char
+                            AND ocr_lines.start_char < chunk_fts.end_char
+                    ),
+                    pdf_pages.ocr_confidence
                 ) AS ocr_confidence,
                 bm25(chunk_fts, 3.0, 2.0, 1.0, 0.5) AS rank_score,
                 files.directory_id,

@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS pdf_pages (
     start_char INTEGER NOT NULL,
     end_char INTEGER NOT NULL,
     page_number INTEGER NOT NULL,
+    ocr_used INTEGER NOT NULL DEFAULT 0,
+    ocr_confidence REAL,
     PRIMARY KEY(file_id, start_char)
 );
 CREATE TABLE IF NOT EXISTS ocr_documents (
@@ -121,6 +123,11 @@ class MetadataStore:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(directories)")}
             if "project" not in columns:
                 db.execute("ALTER TABLE directories ADD COLUMN project TEXT")
+            page_columns = {row["name"] for row in db.execute("PRAGMA table_info(pdf_pages)")}
+            if "ocr_used" not in page_columns:
+                db.execute("ALTER TABLE pdf_pages ADD COLUMN ocr_used INTEGER NOT NULL DEFAULT 0")
+            if "ocr_confidence" not in page_columns:
+                db.execute("ALTER TABLE pdf_pages ADD COLUMN ocr_confidence REAL")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=30)

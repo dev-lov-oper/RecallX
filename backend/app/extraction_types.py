@@ -7,6 +7,8 @@ class PageSpan:
     number: int
     start: int
     end: int
+    ocr_used: bool = False
+    ocr_confidence: float | None = None
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class ExtractionResult:
     text: str = ""
     encoding: str | None = None
     pages: tuple[PageSpan, ...] = ()
-    pdf_metadata: dict[str, str | int] | None = None
+    pdf_metadata: dict[str, str | int | float] | None = None
     docx_blocks: tuple[DocxBlock, ...] = ()
     docx_metadata: dict[str, str | int] | None = None
     ocr_lines: tuple[OcrLine, ...] = ()
