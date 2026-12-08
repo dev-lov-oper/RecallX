@@ -42,7 +42,7 @@ heading path and the paragraph, heading or table row it came from. Table and row
 numbers start at one. Results also include available Word core properties, such as
 title, author and modification date. Use `"extension": ".docx"` to search Word files.
 
-Images (`.png`, `.jpg`, `.jpeg`, `.webp`) are processed with local PaddleOCR so text inside screenshots, diagrams, and photos becomes searchable. Image results include `ocr_confidence`, `ocr_metadata` (image dimensions, format, confidence stats, and path), and the validated original image path. Unreadable or corrupted images record a per-file error without interrupting indexing.
+Images (`.png`, `.jpg`, `.jpeg`, `.webp`) are processed with local PaddleOCR and indexed into a dedicated `image_ocr` ChromaDB collection alongside text search so screenshots, diagrams, and photos work with semantic, keyword, and hybrid search. Image results include `ocr_confidence`, `ocr_metadata` (image dimensions, format, confidence stats, and path), and the validated original image path. Unreadable or corrupted images record a per-file error without interrupting indexing.
 
 ### 3. Start RecallX
 

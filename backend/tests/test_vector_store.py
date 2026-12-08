@@ -7,7 +7,7 @@ from unittest import TestCase
 from backend.app.chunking import TextChunk
 from backend.app.embeddings import EmbeddedChunk
 from backend.app.scanner import ScannedFile
-from backend.app.vector_store import TextChunkStore
+from backend.app.vector_store import IMAGE_OCR_COLLECTION, TEXT_COLLECTION, TextChunkStore
 
 
 def _sample(file_id, number, text, dimension):
@@ -62,3 +62,67 @@ class VectorStoreTest(TestCase):
             store.search(expected.vector, where={})
         store.delete_file("7")
         self.assertEqual(store.search(expected.vector), [])
+
+    def test_dedicated_image_ocr_collection_routing_metadata_and_queries(self):
+        directory = self.enterContext(TemporaryDirectory(ignore_cleanup_errors=True))
+        store = TextChunkStore(directory)
+        self.addCleanup(store.close)
+        self.assertEqual(store.text_collection.name, TEXT_COLLECTION)
+        self.assertEqual(store.image_ocr_collection.name, IMAGE_OCR_COLLECTION)
+
+        note = _sample("doc-1", 1, "deployment checklist", 0)
+        img_path = Path("images/diagram.png").absolute()
+        img_file = ScannedFile(img_path, Path("images/diagram.png"), "image", ".png", 2048, 1796670000123456789)
+        ocr_chunk = TextChunk(
+            "img-1",
+            img_file,
+            1,
+            0,
+            26,
+            "Kubernetes Ingress Diagram",
+            None,
+            "ok",
+            ocr_confidence=0.94,
+            ocr_metadata={
+                "format": "PNG",
+                "width": 800,
+                "height": 600,
+                "line_count": 1,
+                "image_path": str(img_path),
+                "mean_confidence": 0.94,
+                "min_confidence": 0.94,
+                "max_confidence": 0.94,
+            },
+        )
+        ocr_vec = [0.0] * 384
+        ocr_vec[1] = 1.0
+        store.upsert([note, EmbeddedChunk(ocr_chunk, ocr_vec)])
+
+        self.assertEqual(store.text_count(), 1)
+        self.assertEqual(store.image_ocr_count(), 1)
+        self.assertEqual(store.count(), 2)
+
+        raw = store.image_ocr_collection.get(include=["documents", "metadatas", "embeddings"])
+        self.assertEqual(raw["documents"], ["Kubernetes Ingress Diagram"])
+        self.assertEqual(raw["metadatas"][0]["image_path"], str(img_path))
+        self.assertEqual(raw["metadatas"][0]["path"], str(img_path))
+        self.assertEqual(raw["metadatas"][0]["ocr_confidence"], 0.94)
+        self.assertEqual(len(raw["embeddings"][0]), 384)
+
+        image_hits = store.search(ocr_vec, limit=5, where={"kind": "image"})
+        self.assertEqual([h.chunk.file_id for h in image_hits], ["img-1"])
+        self.assertEqual(image_hits[0].chunk.ocr_confidence, 0.94)
+        self.assertEqual(image_hits[0].chunk.ocr_metadata["image_path"], str(img_path))
+
+        ext_hits = store.search(ocr_vec, limit=5, where={"extension": ".png"})
+        self.assertEqual([h.chunk.file_id for h in ext_hits], ["img-1"])
+
+        text_only_hits = store.search(ocr_vec, limit=5, where={"kind": "text"})
+        self.assertEqual([h.chunk.file_id for h in text_only_hits], ["doc-1"])
+
+        unfiltered = store.search(ocr_vec, limit=5)
+        self.assertEqual([h.chunk.file_id for h in unfiltered], ["img-1", "doc-1"])
+
+        store.delete_file("img-1")
+        self.assertEqual(store.image_ocr_count(), 0)
+        self.assertEqual(store.text_count(), 1)

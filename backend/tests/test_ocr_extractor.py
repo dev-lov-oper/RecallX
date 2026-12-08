@@ -8,7 +8,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw, ImageFont
 
 from backend.app.chunking import chunk_text
-from backend.app.embeddings import EmbeddedChunk
+from backend.app.embeddings import EmbeddedChunk, TextEmbedder
 from backend.app.extractors import extract_file
 from backend.app.files import get_file_metadata, get_file_preview
 from backend.app.indexing import index_directory
@@ -200,6 +200,7 @@ class OcrExtractorTests(unittest.TestCase):
         data_dir = self.root / "data"
         catalog = MetadataStore(data_dir / "catalog.db")
         vectors = TextChunkStore(data_dir / "chroma")
+        self.addCleanup(vectors.close)
         keywords = KeywordChunkStore(data_dir / "catalog.db")
         embedder = _HashEmbedder()
 
@@ -226,6 +227,23 @@ class OcrExtractorTests(unittest.TestCase):
                 statuses,
                 {"architecture.png": "indexed", "broken.jpg": "error", "notes.md": "indexed"},
             )
+
+            self.assertEqual(vectors.text_count(), 1)
+            self.assertEqual(vectors.image_ocr_count(), 1)
+            self.assertEqual(vectors.image_ocr_collection.name, "image_ocr")
+            ocr_rows = vectors.image_ocr_collection.get(include=["documents", "metadatas", "embeddings"])
+            self.assertEqual(ocr_rows["documents"], ["Kubernetes Ingress Timeout\nRetry Policy 30s"])
+            self.assertEqual(ocr_rows["metadatas"][0]["image_path"], str(img_path))
+            self.assertEqual(ocr_rows["metadatas"][0]["ocr_confidence"], 0.9)
+            self.assertEqual(len(ocr_rows["embeddings"][0]), 384)
+
+            all_sem_resp = search(
+                SearchRequest(query="Kubernetes Ingress Timeout"),
+                lambda: embedder,
+                catalog,
+                vectors,
+            )
+            self.assertEqual(all_sem_resp.results[0].path, str(img_path))
 
             sem_resp = search(
                 SearchRequest(query="Kubernetes Ingress Timeout", category="image", extension=".png"),
@@ -284,6 +302,56 @@ class OcrExtractorTests(unittest.TestCase):
                 self.assertIn(text_line.replace(" ", "")[:8], normalized)
                 self.assertGreater(result.ocr_metadata["mean_confidence"], 0.5)
                 self.assertEqual(result.ocr_metadata["image_path"], str(img_path))
+
+    @unittest.skipUnless(
+        os.getenv("RECALLX_TEST_MODEL") == "1",
+        "Set RECALLX_TEST_MODEL=1 to run live PaddleOCR + Sentence Transformer integration test",
+    )
+    def test_real_paddleocr_and_minilm_indexing_into_image_ocr_collection(self):
+        docs = self.root / "corpus"
+        docs.mkdir()
+        invoice_img = docs / "invoice.png"
+        invoice_img.write_bytes(_make_image_bytes("PNG", lines=("INVOICE PAYMENT DUE", "TOTAL USD 4820")))
+        auth_img = docs / "oauth.webp"
+        auth_img.write_bytes(_make_image_bytes("WEBP", lines=("OAUTH REFRESH TOKEN", "SESSION EXPIRY")))
+        readme = docs / "notes.md"
+        readme.write_text("Database backup schedule runs nightly at midnight.\n", encoding="utf-8")
+
+        data_dir = self.root / "data_live"
+        catalog = MetadataStore(data_dir / "catalog.db")
+        vectors = TextChunkStore(data_dir / "chroma")
+        self.addCleanup(vectors.close)
+        keywords = KeywordChunkStore(data_dir / "catalog.db")
+        embedder = TextEmbedder(local_files_only=True)
+
+        index_directory(docs, catalog, embedder, vectors, keywords=keywords)
+
+        self.assertEqual(vectors.text_count(), 1)
+        self.assertEqual(vectors.image_ocr_count(), 2)
+        stored = vectors.image_ocr_collection.get(include=["documents", "metadatas", "embeddings"])
+        stored_paths = {meta["image_path"] for meta in stored["metadatas"]}
+        self.assertEqual(stored_paths, {str(invoice_img), str(auth_img)})
+        self.assertTrue(all(len(vec) == 384 for vec in stored["embeddings"]))
+
+        sem_invoice = search(
+            SearchRequest(query="overdue invoice payment amount", limit=3),
+            lambda: embedder,
+            catalog,
+            vectors,
+        )
+        self.assertEqual(sem_invoice.results[0].path, str(invoice_img))
+        self.assertEqual(sem_invoice.results[0].kind, "image")
+        self.assertGreater(sem_invoice.results[0].ocr_confidence, 0.5)
+        self.assertEqual(sem_invoice.results[0].ocr_metadata["image_path"], str(invoice_img))
+
+        hyb_auth = hybrid_search(
+            SearchRequest(query="oauth refresh token", category="image", limit=3),
+            lambda: embedder,
+            catalog,
+            vectors,
+            keywords,
+        )
+        self.assertEqual(hyb_auth.results[0].path, str(auth_img))
 
 
 if __name__ == "__main__":

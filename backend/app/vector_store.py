@@ -12,7 +12,10 @@ import chromadb
 from .chunking import TextChunk
 from .extraction_types import DocxBlock
 from .embeddings import MODEL_ID, MODEL_REVISION, EmbeddedChunk
-from .scanner import ScannedFile
+from .scanner import IMAGE, ScannedFile
+
+TEXT_COLLECTION = "text_chunks"
+IMAGE_OCR_COLLECTION = "image_ocr"
 
 
 def _id(file_id: int | str, number: int) -> str:
@@ -37,6 +40,10 @@ def _metadata(chunk: TextChunk) -> dict:
                         docx_metadata=json.dumps(chunk.docx_metadata))
     if chunk.ocr_metadata is not None:
         metadata["ocr_metadata"] = json.dumps(chunk.ocr_metadata)
+        if "image_path" in chunk.ocr_metadata:
+            metadata["image_path"] = str(chunk.ocr_metadata["image_path"])
+    if chunk.file.kind == "image" and "image_path" not in metadata:
+        metadata["image_path"] = str(file.path)
     if chunk.ocr_confidence is not None:
         metadata["ocr_confidence"] = chunk.ocr_confidence
     return metadata
@@ -71,65 +78,143 @@ class SearchHit:
     distance: float
 
 
+def _open_collection(client: chromadb.ClientAPI, name: str, model: dict):
+    collection = client.get_or_create_collection(
+        name=name,
+        embedding_function=None,
+        metadata=model,
+        configuration={"hnsw": {"space": "cosine"}},
+    )
+    if collection.metadata != model:
+        client.close()
+        raise ValueError(f"The {name} collection uses a different embedding model")
+    return collection
+
+
+def _collections_for_where(where: dict | None) -> tuple[bool, bool]:
+    """Determine which Chroma collections (text_chunks, image_ocr) can satisfy a filter."""
+    if not where:
+        return True, True
+    if "$and" in where:
+        results = [_collections_for_where(clause) for clause in where["$and"]]
+        return all(r[0] for r in results), all(r[1] for r in results)
+    if "$or" in where:
+        results = [_collections_for_where(clause) for clause in where["$or"]]
+        return any(r[0] for r in results), any(r[1] for r in results)
+    if "kind" in where:
+        spec = where["kind"]
+        allowed = set(spec["$in"]) if isinstance(spec, dict) and "$in" in spec else {spec} if isinstance(spec, str) else None
+        if allowed is not None:
+            return bool(allowed - {"image"}), "image" in allowed
+    if "extension" in where:
+        spec = where["extension"]
+        allowed = set(spec["$in"]) if isinstance(spec, dict) and "$in" in spec else {spec} if isinstance(spec, str) else None
+        if allowed is not None:
+            return bool(allowed - IMAGE), bool(allowed & IMAGE)
+    return True, True
+
+
+def _query_collection(collection, vector: list[float], limit: int, where: dict | None) -> list[SearchHit]:
+    col_count = collection.count()
+    if col_count == 0:
+        return []
+    kwargs = {} if where is None else {"where": where}
+    rows = collection.query(
+        query_embeddings=[vector],
+        n_results=min(limit, col_count),
+        include=["documents", "metadatas", "distances"],
+        **kwargs,
+    )
+    return [
+        SearchHit(_restore_chunk(document, metadata), distance)
+        for document, metadata, distance in zip(
+            rows["documents"][0], rows["metadatas"][0], rows["distances"][0], strict=True
+        )
+    ]
+
+
 class TextChunkStore:
     def __init__(self, directory: Path | str):
         self._client = chromadb.PersistentClient(path=str(Path(directory).resolve()))
         model = {"model_id": MODEL_ID, "model_revision": MODEL_REVISION}
-        self._collection = self._client.get_or_create_collection(
-            name="text_chunks", embedding_function=None, metadata=model,
-            configuration={"hnsw": {"space": "cosine"}},
-        )
-        if self._collection.metadata != model:
-            self._client.close()
-            raise ValueError("The text_chunks collection uses a different embedding model")
+        self._collection = _open_collection(self._client, TEXT_COLLECTION, model)
+        self._ocr_collection = _open_collection(self._client, IMAGE_OCR_COLLECTION, model)
         self._batch_size = min(256, self._client.get_max_batch_size())
+
+    @property
+    def text_collection(self):
+        return self._collection
+
+    @property
+    def image_ocr_collection(self):
+        return self._ocr_collection
 
     def close(self) -> None:
         self._client.close()
 
-    def count(self) -> int:
+    def text_count(self) -> int:
         return self._collection.count()
 
+    def image_ocr_count(self) -> int:
+        return self._ocr_collection.count()
+
+    def count(self) -> int:
+        return self._collection.count() + self._ocr_collection.count()
+
     def upsert(self, items: Iterable[EmbeddedChunk]) -> None:
-        """Insert or update by (file ID, chunk number). Completed batches can be retried."""
+        """Insert or update chunks, routing image OCR chunks to the dedicated image_ocr collection."""
         for batch in batched(items, self._batch_size):
+            text_batch: list[EmbeddedChunk] = []
+            ocr_batch: list[EmbeddedChunk] = []
             for item in batch:
                 _check_vector(item.vector)
-            self._collection.upsert(
-                ids=[_id(item.chunk.file_id, item.chunk.chunk_number) for item in batch],
-                documents=[item.chunk.text for item in batch],
-                embeddings=[item.vector for item in batch],
-                metadatas=[_metadata(item.chunk) for item in batch],
-            )
+                if item.chunk.file.kind == "image":
+                    ocr_batch.append(item)
+                else:
+                    text_batch.append(item)
+            for collection, target_batch in (
+                (self._collection, text_batch),
+                (self._ocr_collection, ocr_batch),
+            ):
+                if target_batch:
+                    collection.upsert(
+                        ids=[_id(item.chunk.file_id, item.chunk.chunk_number) for item in target_batch],
+                        documents=[item.chunk.text for item in target_batch],
+                        embeddings=[item.vector for item in target_batch],
+                        metadatas=[_metadata(item.chunk) for item in target_batch],
+                    )
 
     def get(self, file_id: int | str, chunk_number: int) -> EmbeddedChunk | None:
-        rows = self._collection.get(ids=[_id(file_id, chunk_number)],
-                                    include=["documents", "metadatas", "embeddings"])
-        if not rows["ids"]:
-            return None
-        chunk = _restore_chunk(rows["documents"][0], rows["metadatas"][0])
-        return EmbeddedChunk(chunk, rows["embeddings"][0].tolist())
+        record_id = _id(file_id, chunk_number)
+        for collection in (self._collection, self._ocr_collection):
+            rows = collection.get(ids=[record_id], include=["documents", "metadatas", "embeddings"])
+            if rows["ids"]:
+                chunk = _restore_chunk(rows["documents"][0], rows["metadatas"][0])
+                return EmbeddedChunk(chunk, rows["embeddings"][0].tolist())
+        return None
 
     def search(self, vector: list[float], limit: int = 5, *,
                where: dict | None = None) -> list[SearchHit]:
-        """Retrieve nearest chunks in ascending cosine-distance order."""
+        """Retrieve nearest chunks across active collections in ascending cosine-distance order."""
         if limit < 1:
             raise ValueError("limit must be positive")
         if where is not None and (not isinstance(where, dict) or not where):
             raise ValueError("where must be a non-empty dictionary")
         _check_vector(vector)
-        kwargs = {} if where is None else {"where": where}
-        rows = self._collection.query(query_embeddings=[vector], n_results=limit,
-                                      include=["documents", "metadatas", "distances"], **kwargs)
-        return [
-            SearchHit(_restore_chunk(document, metadata), distance)
-            for document, metadata, distance in zip(
-                rows["documents"][0], rows["metadatas"][0], rows["distances"][0], strict=True
-            )
-        ]
+        use_text, use_ocr = _collections_for_where(where)
+        hits: list[SearchHit] = []
+        if use_text:
+            hits.extend(_query_collection(self._collection, vector, limit, where))
+        if use_ocr:
+            hits.extend(_query_collection(self._ocr_collection, vector, limit, where))
+        hits.sort(key=lambda hit: (hit.distance, str(hit.chunk.file_id), hit.chunk.chunk_number))
+        return hits[:limit]
 
     def delete(self, file_id: int | str, chunk_number: int) -> None:
-        self._collection.delete(ids=[_id(file_id, chunk_number)])
+        record_id = _id(file_id, chunk_number)
+        self._collection.delete(ids=[record_id])
+        self._ocr_collection.delete(ids=[record_id])
 
     def delete_file(self, file_id: int | str) -> None:
         self._collection.delete(where={"file_id": file_id})
+        self._ocr_collection.delete(where={"file_id": file_id})
