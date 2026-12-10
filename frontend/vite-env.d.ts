@@ -29,6 +29,14 @@ export interface AuthorizedDirectory {
   readonly lastError: string | null;
 }
 
+export interface ApiBridgeResponse<T = unknown> {
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly code?: 'TIMEOUT' | 'UNAVAILABLE' | 'HTTP_ERROR' | 'INVALID_REQUEST' | 'FORBIDDEN_ROUTE';
+  readonly error?: string;
+  readonly data?: T;
+}
+
 export interface RecallXDesktopBridge {
   readonly isElectron: boolean;
   readonly platform: string;
@@ -40,6 +48,12 @@ export interface RecallXDesktopBridge {
   pingBackend: () => Promise<{ ok: boolean; status?: number; data?: unknown; error?: string }>;
   getBackendStatus: () => Promise<BackendLifecycleStatus>;
   restartBackend: () => Promise<BackendLifecycleStatus>;
+  apiRequest: <T = unknown>(options: {
+    method?: 'GET' | 'POST' | 'DELETE';
+    path: string;
+    body?: unknown;
+    timeoutMs?: number;
+  }) => Promise<ApiBridgeResponse<T>>;
   onBackendStatus: (callback: (status: BackendLifecycleStatus) => void) => () => void;
   selectFolder: (options?: { title?: string }) => Promise<{
     canceled: boolean;

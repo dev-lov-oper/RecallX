@@ -159,6 +159,31 @@ async function validateAllowedFilePath(rawPath) {
   return { ok: true, resolvedPath: realFilePath };
 }
 
+const ALLOWED_API_METHODS = new Set(['GET', 'POST', 'DELETE']);
+const ALLOWED_API_PATH_PATTERNS = [
+  /^\/health$/,
+  /^\/projects$/,
+  /^\/projects\/\d+$/,
+  /^\/search(?:\/(?:keyword|hybrid|images|multimodal))?(?:\/files)?$/,
+  /^\/history(?:\/\d+\/run|\/\d+)?$/,
+  /^\/queries(?:\/\d+\/run|\/\d+)?$/,
+  /^\/suggestions(?:\?.*)?$/,
+  /^\/files\/[^/]+(?:\/preview(?:\?.*)?)?$/,
+];
+
+const DEFAULT_API_TIMEOUT_MS = 10000;
+const MAX_API_TIMEOUT_MS = 60000;
+
+function isAllowedApiPath(rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > 2048) {
+    return false;
+  }
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//') || rawPath.includes('..')) {
+    return false;
+  }
+  return ALLOWED_API_PATH_PATTERNS.some((pattern) => pattern.test(rawPath));
+}
+
 function isAllowedExternalUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_PATH_LENGTH) {
     return false;
@@ -293,6 +318,81 @@ function registerIpcHandlers() {
   ipcMain.handle('recallx:restart-backend', async (event) => {
     assertTrustedSender(event);
     return backendManager.restart();
+  });
+
+  ipcMain.handle('recallx:api-request', async (event, options) => {
+    assertTrustedSender(event);
+    if (!isPlainObject(options)) {
+      return { ok: false, code: 'INVALID_REQUEST', error: 'API request options must be an object' };
+    }
+
+    const method = typeof options.method === 'string' ? options.method.toUpperCase() : 'GET';
+    if (!ALLOWED_API_METHODS.has(method)) {
+      return { ok: false, code: 'INVALID_REQUEST', error: `Unsupported HTTP method: ${method}` };
+    }
+
+    if (!isAllowedApiPath(options.path)) {
+      return { ok: false, code: 'FORBIDDEN_ROUTE', error: 'API endpoint is not permitted via generic request' };
+    }
+
+    const rawTimeout = typeof options.timeoutMs === 'number' ? options.timeoutMs : DEFAULT_API_TIMEOUT_MS;
+    const timeoutMs = Math.min(Math.max(500, rawTimeout), MAX_API_TIMEOUT_MS);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const fetchOptions = {
+        method,
+        signal: controller.signal,
+        headers: {},
+      };
+      if (options.body !== undefined && method !== 'GET') {
+        fetchOptions.headers['Content-Type'] = 'application/json';
+        fetchOptions.body = JSON.stringify(options.body);
+      }
+
+      const response = await net.fetch(`${BACKEND_BASE_URL}${options.path}`, fetchOptions);
+      const text = await response.text();
+      let data = null;
+      if (text.length > 0) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      }
+
+      if (!response.ok) {
+        const detail =
+          (data && typeof data === 'object' && typeof data.detail === 'string' && data.detail) ||
+          `Backend returned HTTP ${response.status}`;
+        return {
+          ok: false,
+          code: 'HTTP_ERROR',
+          status: response.status,
+          error: detail,
+          data,
+        };
+      }
+
+      return { ok: true, status: response.status, data };
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        return {
+          ok: false,
+          code: 'TIMEOUT',
+          error: `Request timed out after ${timeoutMs}ms`,
+        };
+      }
+      return {
+        ok: false,
+        code: 'UNAVAILABLE',
+        error: error instanceof Error ? error.message : 'RecallX backend is unavailable',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   ipcMain.handle('recallx:select-folder', async (event, options) => {

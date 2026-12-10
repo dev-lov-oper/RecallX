@@ -29,6 +29,19 @@ const recallxBridge = Object.freeze({
 
   restartBackend: () => ipcRenderer.invoke('recallx:restart-backend'),
 
+  apiRequest: (options) => {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      return Promise.reject(new TypeError('options must be a plain object'));
+    }
+    assertNonEmptyString(options.path, 'path');
+    return ipcRenderer.invoke('recallx:api-request', {
+      method: typeof options.method === 'string' ? options.method : 'GET',
+      path: options.path,
+      body: options.body,
+      timeoutMs: typeof options.timeoutMs === 'number' ? options.timeoutMs : undefined,
+    });
+  },
+
   onBackendStatus: (callback) => {
     if (typeof callback !== 'function') {
       throw new TypeError('callback must be a function');
