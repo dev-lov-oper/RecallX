@@ -6,6 +6,7 @@ export default function App() {
   const desktopBridge = window.recallx;
   const [backendStatus, setBackendStatus] = useState<BackendStatus>('checking');
   const [backendMessage, setBackendMessage] = useState<string>('Checking local API at 127.0.0.1:8000...');
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
 
   const checkHealth = useCallback(async () => {
     setBackendStatus('checking');
@@ -33,6 +34,16 @@ export default function App() {
     } catch {
       setBackendStatus('offline');
       setBackendMessage('RecallX backend is not reachable at 127.0.0.1:8000');
+    }
+  }, [desktopBridge]);
+
+  const handleSelectFolder = useCallback(async () => {
+    if (!desktopBridge) {
+      return;
+    }
+    const result = await desktopBridge.selectFolder({ title: 'Select Folder to Index in RecallX' });
+    if (!result.canceled && result.folderPath) {
+      setSelectedFolder(result.folderPath);
     }
   }, [desktopBridge]);
 
@@ -65,7 +76,17 @@ export default function App() {
             <button type="button" className="btn" onClick={() => void checkHealth()}>
               Refresh Backend Status
             </button>
+            {desktopBridge && (
+              <button type="button" className="btn" onClick={() => void handleSelectFolder()}>
+                Select Folder
+              </button>
+            )}
           </div>
+          {selectedFolder && (
+            <p style={{ marginTop: '12px' }}>
+              Selected folder: <code>{selectedFolder}</code>
+            </p>
+          )}
         </section>
 
         <section className="card">

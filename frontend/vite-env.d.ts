@@ -1,5 +1,12 @@
 /// <reference types="vite/client" />
 
+export type RecallXWindowAction =
+  | 'minimize'
+  | 'maximize'
+  | 'unmaximize'
+  | 'toggle-maximize'
+  | 'close';
+
 export interface RecallXDesktopBridge {
   readonly isElectron: boolean;
   readonly platform: string;
@@ -9,6 +16,25 @@ export interface RecallXDesktopBridge {
     readonly node: string;
   };
   pingBackend: () => Promise<{ ok: boolean; status?: number; data?: unknown; error?: string }>;
+  selectFolder: (options?: { title?: string }) => Promise<{
+    canceled: boolean;
+    folderPath: string | null;
+    error?: string;
+  }>;
+  openFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  revealFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  getAppInfo: () => Promise<{
+    name: string;
+    version: string;
+    isPackaged: boolean;
+    platform: string;
+  }>;
+  windowControl: (action: RecallXWindowAction) => Promise<{
+    ok: boolean;
+    isMaximized?: boolean;
+    error?: string;
+  }>;
+  openExternalUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 declare global {
