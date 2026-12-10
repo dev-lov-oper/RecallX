@@ -1,4 +1,14 @@
-export type SearchMode = 'hybrid' | 'semantic' | 'keyword' | 'multimodal';
+export type SearchMode = 'hybrid' | 'semantic' | 'keyword' | 'multimodal' | 'images';
+
+export interface DocxBlock {
+  kind: 'paragraph' | 'heading' | 'table_row';
+  start: number;
+  end: number;
+  heading_path: string[];
+  heading_level?: number | null;
+  table_number?: number | null;
+  row_number?: number | null;
+}
 
 export interface HealthResponse {
   status: string;
@@ -62,7 +72,11 @@ export interface SearchResult {
   snippet_end_char: number;
   score: number;
   page_number?: number | null;
+  pdf_metadata?: Record<string, string | number> | null;
+  docx_metadata?: Record<string, string | number> | null;
+  docx_block?: DocxBlock | null;
   ocr_confidence?: number | null;
+  ocr_metadata?: Record<string, string | number> | null;
 }
 
 export interface PaginatedSearchResponse {
@@ -90,12 +104,26 @@ export interface MultimodalSearchResult {
   source_scores: Record<string, number>;
   score: number;
   chunk_number?: number | null;
+  start_char?: number | null;
+  end_char?: number | null;
   snippet: string;
   highlighted_snippet: string;
   highlights: HighlightSpan[];
+  snippet_start_char?: number | null;
+  snippet_end_char?: number | null;
   page_number?: number | null;
+  pdf_metadata?: Record<string, string | number> | null;
+  docx_metadata?: Record<string, string | number> | null;
+  docx_block?: DocxBlock | null;
   ocr_confidence?: number | null;
+  ocr_metadata?: Record<string, string | number> | null;
+  image_format?: string | null;
+  width?: number | null;
+  height?: number | null;
   dimensions?: string | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  duplicate_of?: string | null;
 }
 
 export interface MultimodalSearchResponse {

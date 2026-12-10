@@ -46,6 +46,7 @@ const SEARCH_ENDPOINTS: Record<SearchMode, string> = {
   keyword: '/search/keyword',
   hybrid: '/search/hybrid',
   multimodal: '/search/multimodal',
+  images: '/search/images',
 };
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {

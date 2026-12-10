@@ -1,26 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, recallxApi } from '../services/api.ts';
+import {
+  fromMultimodalResult,
+  fromSearchResult,
+  fromVisualResult,
+  type NormalizedSearchResult,
+} from './SearchResultCard.tsx';
+import { SearchResultList } from './SearchResultList.tsx';
 import type {
-  MultimodalSearchResult,
   ProjectInfo,
   SearchMode,
   SearchRequestPayload,
-  SearchResult,
 } from '../types/api.ts';
 import type { BackendLifecycleState } from '../../vite-env.d.ts';
-
-type UnifiedResultItem = {
-  key: string;
-  path: string;
-  relativePath: string;
-  project: string;
-  kind: string;
-  extension: string;
-  snippet: string;
-  score: number;
-  pageNumber?: number | null;
-  ocrConfidence?: number | null;
-};
 
 interface SearchPanelProps {
   backendState: BackendLifecycleState;
@@ -40,7 +32,7 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
 
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [results, setResults] = useState<UnifiedResultItem[]>([]);
+  const [results, setResults] = useState<NormalizedSearchResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [fileActionError, setFileActionError] = useState<string | null>(null);
 
@@ -110,38 +102,17 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
           const response = await recallxApi.searchMultimodal(payload, {
             signal: controller.signal,
           });
-          setResults(
-            response.results.map((item: MultimodalSearchResult, idx: number) => ({
-              key: `${item.file_id}-${item.chunk_number ?? idx}`,
-              path: item.path,
-              relativePath: item.relative_path,
-              project: item.project,
-              kind: item.result_type || item.kind,
-              extension: item.extension,
-              snippet: item.snippet || `[${item.result_type}] ${item.file_name}`,
-              score: item.score,
-              pageNumber: item.page_number,
-              ocrConfidence: item.ocr_confidence,
-            })),
-          );
+          setResults(response.results.map(fromMultimodalResult));
+        } else if (searchMode === 'images') {
+          const response = await recallxApi.searchImages(payload, {
+            signal: controller.signal,
+          });
+          setResults(response.results.map(fromVisualResult));
         } else {
           const response = await recallxApi.search(searchMode, payload, {
             signal: controller.signal,
           });
-          setResults(
-            response.results.map((item: SearchResult) => ({
-              key: `${item.file_id}-${item.chunk_number}`,
-              path: item.path,
-              relativePath: item.relative_path,
-              project: item.project,
-              kind: item.kind,
-              extension: item.extension,
-              snippet: item.snippet,
-              score: item.score,
-              pageNumber: item.page_number,
-              ocrConfidence: item.ocr_confidence,
-            })),
-          );
+          setResults(response.results.map(fromSearchResult));
         }
       } catch (error) {
         if (error instanceof ApiError && error.code === 'ABORTED') {
@@ -223,6 +194,7 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
           <option value="semantic">Semantic</option>
           <option value="keyword">Keyword</option>
           <option value="multimodal">Multimodal</option>
+          <option value="images">Visual Images</option>
         </select>
         <button
           type="submit"
@@ -324,41 +296,12 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
       )}
 
       {results.length > 0 && (
-        <div className="results-list">
-          {results.map((item) => (
-            <div key={item.key} className="result-item">
-              <div className="result-header">
-                <div className="result-path">
-                  <span className="badge">{item.project}</span> {item.relativePath}
-                  {item.pageNumber ? ` · p. ${item.pageNumber}` : ''}
-                  {typeof item.ocrConfidence === 'number'
-                    ? ` · OCR ${(item.ocrConfidence * 100).toFixed(0)}%`
-                    : ''}
-                  <span className="score-tag">Score {item.score.toFixed(3)}</span>
-                </div>
-                {desktopBridge && (
-                  <div className="dir-actions">
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleOpenFile(item.path)}
-                    >
-                      Open
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleRevealFile(item.path)}
-                    >
-                      Reveal
-                    </button>
-                  </div>
-                )}
-              </div>
-              <div className="result-snippet">{item.snippet}</div>
-            </div>
-          ))}
-        </div>
+        <SearchResultList
+          results={results}
+          canOpenFiles={Boolean(desktopBridge)}
+          onOpenFile={(path) => void handleOpenFile(path)}
+          onRevealFile={(path) => void handleRevealFile(path)}
+        />
       )}
     </section>
   );
