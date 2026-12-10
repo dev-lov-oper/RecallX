@@ -268,7 +268,9 @@ class BackendManager extends EventEmitter {
         env.RECALLX_DATA_DIR = path.join(userDataDir, 'data');
       }
       if (!env.HF_HOME) {
-        env.HF_HOME = path.join(userDataDir, 'models', 'huggingface');
+        const bundledHfCache = path.join(process.resourcesPath, 'models', 'huggingface');
+        const userHfCache = path.join(app.getPath('home'), '.cache', 'huggingface');
+        env.HF_HOME = fileExists(bundledHfCache) ? bundledHfCache : userHfCache;
       }
       if (!env.TORCH_HOME) {
         env.TORCH_HOME = path.join(userDataDir, 'models', 'torch');
