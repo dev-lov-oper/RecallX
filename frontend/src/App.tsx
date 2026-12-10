@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { IndexingDashboard } from './components/IndexingDashboard.tsx';
 import { SearchPanel } from './components/SearchPanel.tsx';
 import { ApiError, recallxApi } from './services/api.ts';
 import type { ProjectInfo } from './types/api.ts';
@@ -14,6 +15,7 @@ export default function App() {
   const [directories, setDirectories] = useState<AuthorizedDirectory[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [indexingPath, setIndexingPath] = useState<string | null>(null);
+  const [syncProgressText, setSyncProgressText] = useState<string | null>(null);
   const [directoryActionError, setDirectoryActionError] = useState<string | null>(null);
 
   const loadDirectories = useCallback(async () => {
@@ -31,7 +33,7 @@ export default function App() {
       const response = await recallxApi.getProjects();
       setProjects(response.projects);
     } catch {
-      // Backend may still be starting or unavailable; status card surfaces availability.
+      // Backend may still be starting or unavailable; dashboard surfaces status.
     }
   }, []);
 
@@ -63,6 +65,7 @@ export default function App() {
       setBackendState('error');
       setBackendMessage(message);
       setBackendError(null);
+      setIndexedChunks(null);
     }
   }, [desktopBridge, loadProjects]);
 
@@ -132,6 +135,31 @@ export default function App() {
     [checkHealth, loadDirectories],
   );
 
+  const handleSyncAll = useCallback(async () => {
+    if (directories.length === 0) {
+      return;
+    }
+    setDirectoryActionError(null);
+    for (let i = 0; i < directories.length; i += 1) {
+      const dir = directories[i];
+      setIndexingPath(dir.path);
+      setSyncProgressText(`Indexing ${dir.name} (${i + 1} of ${directories.length})...`);
+      try {
+        const { directories: updated } = await recallxApi.indexAuthorizedDirectory(dir.path, dir.name);
+        setDirectories(updated);
+      } catch (error) {
+        setDirectoryActionError(
+          error instanceof Error ? error.message : `Failed while indexing ${dir.name}`,
+        );
+        await loadDirectories();
+        break;
+      }
+    }
+    setIndexingPath(null);
+    setSyncProgressText(null);
+    await checkHealth();
+  }, [directories, checkHealth, loadDirectories]);
+
   useEffect(() => {
     void checkHealth();
     void loadDirectories();
@@ -178,106 +206,24 @@ export default function App() {
       <main className="app-main">
         <SearchPanel backendState={backendState} projects={projects} />
 
-        <section className="card">
-          <h2>Desktop Runtime Ready</h2>
-          <p>{backendMessage}</p>
-          {backendError && (
-            <p style={{ marginTop: '8px', color: '#fca5a5' }}>
-              Details: <code>{backendError}</code>
-            </p>
-          )}
-          {indexedChunks !== null && (
-            <p style={{ marginTop: '8px' }}>
-              Indexed chunks: <strong>{indexedChunks}</strong> · Indexed projects:{' '}
-              <strong>{projects.length}</strong>
-            </p>
-          )}
-          <div className="actions-row">
-            <button type="button" className="btn" onClick={() => void checkHealth()}>
-              Refresh Backend Status
-            </button>
-            {desktopBridge && (
-              <button type="button" className="btn" onClick={() => void handleRestartBackend()}>
-                Restart Backend
-              </button>
-            )}
-          </div>
-        </section>
-
-        <section className="card">
-          <h2>Authorized Directories</h2>
-          <p>
-            Select folders using the native OS dialog. Only directories in this persisted list can
-            be sent to the RecallX backend for indexing.
-          </p>
-          <div className="actions-row">
-            <button
-              type="button"
-              className="btn"
-              disabled={!desktopBridge}
-              onClick={() => void handleAddDirectory()}
-            >
-              Add Directory
-            </button>
-          </div>
-
-          {!desktopBridge && (
-            <p style={{ marginTop: '12px' }}>
-              Native directory selection is available when running inside the Electron desktop app.
-            </p>
-          )}
-
-          {directoryActionError && (
-            <p className="dir-error" style={{ marginTop: '12px' }}>
-              {directoryActionError}
-            </p>
-          )}
-
-          {desktopBridge && directories.length === 0 && (
-            <p style={{ marginTop: '14px' }}>No directories selected yet.</p>
-          )}
-
-          {directories.length > 0 && (
-            <div className="dir-list">
-              {directories.map((dir) => {
-                const isIndexing = indexingPath === dir.path;
-                return (
-                  <div key={dir.path} className="dir-item">
-                    <div className="dir-info">
-                      <div className="dir-name">{dir.name}</div>
-                      <div className="dir-path">
-                        <code>{dir.path}</code>
-                      </div>
-                      <div className="dir-meta">
-                        Status: <strong>{isIndexing ? 'indexing...' : dir.lastStatus}</strong>
-                        {dir.indexedFiles !== null && ` · ${dir.indexedFiles} files`}
-                      </div>
-                      {dir.lastError && <div className="dir-error">{dir.lastError}</div>}
-                    </div>
-                    <div className="dir-actions">
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={isIndexing || backendState !== 'online'}
-                        onClick={() => void handleIndexDirectory(dir)}
-                      >
-                        {isIndexing ? 'Indexing...' : 'Index'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        disabled={isIndexing}
-                        onClick={() => void handleRemoveDirectory(dir.path)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        <IndexingDashboard
+          backendState={backendState}
+          backendMessage={backendMessage}
+          backendError={backendError}
+          indexedChunks={indexedChunks}
+          directories={directories}
+          projects={projects}
+          indexingPath={indexingPath}
+          syncProgressText={syncProgressText}
+          directoryActionError={directoryActionError}
+          canManageDirectories={Boolean(desktopBridge)}
+          onRefreshStatus={() => void checkHealth()}
+          onRestartBackend={() => void handleRestartBackend()}
+          onAddDirectory={() => void handleAddDirectory()}
+          onIndexDirectory={(dir) => void handleIndexDirectory(dir)}
+          onSyncAll={() => void handleSyncAll()}
+          onRemoveDirectory={(dirPath) => void handleRemoveDirectory(dirPath)}
+        />
 
         <section className="card">
           <h2>Runtime Environment</h2>
