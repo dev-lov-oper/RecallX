@@ -34,6 +34,8 @@ export interface SearchRequestPayload {
   offset?: number;
   project?: string | number | Array<string | number> | null;
   extension?: string | string[] | null;
+  file_type?: string | string[] | null;
+  category?: string | string[] | null;
   directory?: string | string[] | null;
   modified_after?: string | number | null;
   modified_before?: string | number | null;

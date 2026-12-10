@@ -299,3 +299,73 @@ body,
   white-space: pre-wrap;
   line-height: 1.5;
 }
+
+.filters-row {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.filter-input {
+  flex: 1;
+  min-width: 160px;
+}
+
+.filter-input-sm {
+  flex: 0 1 140px;
+  min-width: 110px;
+}
+
+.status-banner,
+.loading-banner,
+.empty-state {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(11, 15, 23, 0.5);
+  border: 1px solid var(--surface-border);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #dbeafe;
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(79, 140, 255, 0.3);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: #bfdbfe;
+  font-size: 11px;
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.score-tag {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
