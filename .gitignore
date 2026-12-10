@@ -6,7 +6,9 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
-build/
+build/*
+!build/icon.ico
+!build/icon.png
 dist/
 dist-electron/
 release/

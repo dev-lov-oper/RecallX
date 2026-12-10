@@ -235,6 +235,7 @@ function createMainWindow() {
     minWidth: 900,
     minHeight: 620,
     title: 'RecallX',
+    icon: path.join(__dirname, '..', 'build', 'icon.png'),
     backgroundColor: '#0b0f17',
     show: false,
     autoHideMenuBar: true,

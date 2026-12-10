@@ -6,7 +6,7 @@ const { app, net } = require('electron');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8000;
-const STARTUP_TIMEOUT_MS = 60000;
+const STARTUP_TIMEOUT_MS = 180000;
 const STARTUP_POLL_INTERVAL_MS = 350;
 const HEALTH_CHECK_INTERVAL_MS = 5000;
 const SHUTDOWN_TIMEOUT_MS = 4000;
@@ -49,6 +49,17 @@ function resolvePythonExecutable(backendRoot) {
   }
 
   const isWin = process.platform === 'win32';
+  if (app.isPackaged) {
+    const bundledPython = path.join(
+      process.resourcesPath,
+      'python-runtime',
+      isWin ? 'python.exe' : path.join('bin', 'python3'),
+    );
+    if (fileExists(bundledPython)) {
+      return { command: bundledPython, prefixArgs: [] };
+    }
+  }
+
   const venvRelPaths = isWin
     ? [path.join('.venv', 'Scripts', 'python.exe'), path.join('venv', 'Scripts', 'python.exe')]
     : [path.join('.venv', 'bin', 'python'), path.join('venv', 'bin', 'python')];
@@ -251,8 +262,22 @@ class BackendManager extends EventEmitter {
     ];
 
     const env = { ...process.env };
-    if (!env.RECALLX_DATA_DIR && app.isPackaged) {
-      env.RECALLX_DATA_DIR = path.join(app.getPath('userData'), 'data');
+    if (app.isPackaged) {
+      const userDataDir = app.getPath('userData');
+      if (!env.RECALLX_DATA_DIR) {
+        env.RECALLX_DATA_DIR = path.join(userDataDir, 'data');
+      }
+      if (!env.HF_HOME) {
+        env.HF_HOME = path.join(userDataDir, 'models', 'huggingface');
+      }
+      if (!env.TORCH_HOME) {
+        env.TORCH_HOME = path.join(userDataDir, 'models', 'torch');
+      }
+      env.PYTHONNOUSERSITE = '1';
+      env.PYTHONDONTWRITEBYTECODE = '1';
+    }
+    if (!env.PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK) {
+      env.PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK = 'True';
     }
     env.PYTHONUNBUFFERED = '1';
 

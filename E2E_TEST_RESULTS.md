@@ -44,11 +44,32 @@
 
 ## Unresolved / Pre-existing Issues
 
-1. **ChromaDB empty `image_ocr` HNSW query error in `test_phase3_validation.py`**
+1. **ChromaDB empty `image_ocr` HNSW query in `test_phase3_validation.py`**
    - Running `test_phase3_suite_covers_all_modalities_and_separate_lanes` in `backend/tests/test_phase3_validation.py` raised:
      `chromadb.errors.InternalError: Error executing plan: Internal error: Error creating hnsw segment reader: Nothing found on disk`
      when querying an empty `image_ocr` ChromaDB collection in `backend/app/vector_store.py`.
    - Left untouched in `backend/app/vector_store.py` to avoid altering existing Phase 1–3 backend retrieval logic outside the desktop integration scope.
 
-2. **Native OS file-dialog & `shell.openPath` manual smoke check**
+2. **Interactive OS file-dialog & `shell.openPath` manual smoke check**
    - Automated E2E verified `DirectoryStore` persistence, `validateAllowedFilePath` containment, and `FilePreviewModal` / API integration; interactive OS folder-picker clicks and launching the user's external default application via `shell.openPath` require manual UI interaction.
+
+---
+
+## Windows Packaging & Clean-Environment Installer Test (`RecallX Setup 0.1.0.exe`)
+
+Built `release\RecallX Setup 0.1.0.exe` (`605.1 MB`) using `electron-builder` NSIS (`useZip: true`, `differentialPackage: false`, `compression: "normal"`) with bundled `python-runtime` (Python 3.12 + all 141 dependencies) and `backend/`.
+
+Tested in an isolated Windows environment (fresh `InstallDir`, isolated `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`, system Python stripped from `PATH`):
+
+| Stage | Result | Details |
+| --- | --- | --- |
+| Silent NSIS installation (`/S /D=...`) | Pass | Installed `RecallX.exe`, `Uninstall RecallX.exe`, `resources\python-runtime\python.exe`, and `resources\backend\app\main.py` |
+| First launch (no system Python on `PATH`) | Pass | Auto-started bundled FastAPI backend; `/health` returned `{"status":"ok","indexed_chunks":0}` |
+| Indexing (`POST /projects/index`) | Pass | Indexed 2 sample files (`errors=0`) |
+| Search (`POST /search/hybrid`) | Pass | Returned 2 results including `webhook.py` |
+| External data persistence | Pass | Verified `chroma/` and `catalog.sqlite3` persisted under `%APPDATA%\recallx-desktop\data` outside `InstallDir` |
+| Application restart | Pass | Relaunched `RecallX.exe`; `/health` reported `indexed_chunks=2` and search results persisted |
+| Silent uninstallation (`/currentuser /S`) | Pass | Removed `RecallX.exe` while preserving `%APPDATA%\recallx-desktop\data` |
+
+> **Note**: First-run cold startup of the bundled ML stack (`torch`, `transformers`, `paddlepaddle`, `paddleocr`, `chromadb`) took ~109s on Windows, so `STARTUP_TIMEOUT_MS` in `electron/backendManager.cjs` was raised to `180000` (180s) and `PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True` was configured.
+
