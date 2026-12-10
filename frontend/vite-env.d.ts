@@ -19,6 +19,16 @@ export interface BackendLifecycleStatus {
   readonly indexedChunks: number | null;
 }
 
+export interface AuthorizedDirectory {
+  readonly path: string;
+  readonly name: string;
+  readonly addedAt: string;
+  readonly lastIndexedAt: string | null;
+  readonly lastStatus: string;
+  readonly indexedFiles: number | null;
+  readonly lastError: string | null;
+}
+
 export interface RecallXDesktopBridge {
   readonly isElectron: boolean;
   readonly platform: string;
@@ -35,6 +45,27 @@ export interface RecallXDesktopBridge {
     canceled: boolean;
     folderPath: string | null;
     error?: string;
+  }>;
+  listDirectories: () => Promise<{ ok: boolean; directories: AuthorizedDirectory[] }>;
+  addDirectory: (options?: { title?: string }) => Promise<{
+    canceled: boolean;
+    directory: AuthorizedDirectory | null;
+    directories: AuthorizedDirectory[];
+    error?: string;
+  }>;
+  removeDirectory: (dirPath: string) => Promise<{
+    ok: boolean;
+    directories: AuthorizedDirectory[];
+    error?: string;
+  }>;
+  indexDirectory: (
+    dirPath: string,
+    projectName?: string,
+  ) => Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    directories: AuthorizedDirectory[];
   }>;
   openFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   revealFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;

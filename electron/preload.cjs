@@ -49,6 +49,33 @@ const recallxBridge = Object.freeze({
     return ipcRenderer.invoke('recallx:select-folder', sanitizedOptions);
   },
 
+  listDirectories: () => ipcRenderer.invoke('recallx:list-directories'),
+
+  addDirectory: (options) => {
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+      return Promise.reject(new TypeError('options must be a plain object'));
+    }
+    const sanitizedOptions =
+      options && typeof options.title === 'string' ? { title: options.title } : undefined;
+    return ipcRenderer.invoke('recallx:add-directory', sanitizedOptions);
+  },
+
+  removeDirectory: (dirPath) => {
+    assertNonEmptyString(dirPath, 'dirPath');
+    return ipcRenderer.invoke('recallx:remove-directory', dirPath);
+  },
+
+  indexDirectory: (dirPath, projectName) => {
+    assertNonEmptyString(dirPath, 'dirPath');
+    if (projectName !== undefined && typeof projectName !== 'string') {
+      return Promise.reject(new TypeError('projectName must be a string'));
+    }
+    return ipcRenderer.invoke('recallx:index-directory', {
+      path: dirPath,
+      project: projectName,
+    });
+  },
+
   openFile: (filePath) => {
     assertNonEmptyString(filePath, 'filePath');
     return ipcRenderer.invoke('recallx:open-file', filePath);

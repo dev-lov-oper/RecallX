@@ -2,6 +2,7 @@ const { app, BrowserWindow, dialog, ipcMain, net, session, shell } = require('el
 const fs = require('node:fs');
 const path = require('node:path');
 const { BackendManager } = require('./backendManager.cjs');
+const { DirectoryStore } = require('./directoryStore.cjs');
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
 const backendManager = new BackendManager();
@@ -46,6 +47,7 @@ const BLOCKED_OPEN_EXTENSIONS = new Set([
 
 let mainWindow = null;
 let isQuitting = false;
+let directoryStore = null;
 const selectedFolders = new Set();
 
 function isAllowedAppUrl(targetUrl) {
@@ -83,6 +85,11 @@ function isPathInsideDirectory(candidateRealPath, directoryRealPath) {
 
 async function getAllowedRootDirectories() {
   const roots = new Set(selectedFolders);
+  if (directoryStore) {
+    for (const entry of directoryStore.list()) {
+      roots.add(entry.path);
+    }
+  }
 
   try {
     const response = await net.fetch(`${BACKEND_BASE_URL}/projects`);
@@ -237,6 +244,41 @@ function createMainWindow() {
   return window;
 }
 
+async function pickFolderViaDialog(event, options, defaultTitle) {
+  let title = defaultTitle;
+  if (options !== undefined) {
+    if (!isPlainObject(options)) {
+      return { canceled: true, folderPath: null, error: 'Invalid dialog options' };
+    }
+    if (options.title !== undefined) {
+      if (typeof options.title !== 'string') {
+        return { canceled: true, folderPath: null, error: 'Dialog title must be a string' };
+      }
+      const cleanedTitle = options.title.trim().slice(0, MAX_DIALOG_TITLE_LENGTH);
+      if (cleanedTitle.length > 0) {
+        title = cleanedTitle;
+      }
+    }
+  }
+
+  const parent = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+  const dialogOptions = {
+    title,
+    properties: ['openDirectory'],
+  };
+  const result = parent
+    ? await dialog.showOpenDialog(parent, dialogOptions)
+    : await dialog.showOpenDialog(dialogOptions);
+
+  if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
+    return { canceled: true, folderPath: null };
+  }
+
+  const chosenPath = path.resolve(result.filePaths[0]);
+  selectedFolders.add(chosenPath);
+  return { canceled: false, folderPath: chosenPath };
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('recallx:ping-backend', async (event) => {
     assertTrustedSender(event);
@@ -255,39 +297,148 @@ function registerIpcHandlers() {
 
   ipcMain.handle('recallx:select-folder', async (event, options) => {
     assertTrustedSender(event);
+    return pickFolderViaDialog(event, options, 'Select Folder to Index');
+  });
 
-    let title = 'Select Folder to Index';
-    if (options !== undefined) {
-      if (!isPlainObject(options)) {
-        return { canceled: true, folderPath: null, error: 'Invalid dialog options' };
-      }
-      if (options.title !== undefined) {
-        if (typeof options.title !== 'string') {
-          return { canceled: true, folderPath: null, error: 'Dialog title must be a string' };
-        }
-        const cleanedTitle = options.title.trim().slice(0, MAX_DIALOG_TITLE_LENGTH);
-        if (cleanedTitle.length > 0) {
-          title = cleanedTitle;
-        }
-      }
+  ipcMain.handle('recallx:list-directories', (event) => {
+    assertTrustedSender(event);
+    return { ok: true, directories: directoryStore ? directoryStore.list() : [] };
+  });
+
+  ipcMain.handle('recallx:add-directory', async (event, options) => {
+    assertTrustedSender(event);
+    const picked = await pickFolderViaDialog(event, options, 'Add Directory to RecallX');
+    if (picked.canceled || !picked.folderPath) {
+      return {
+        canceled: true,
+        directory: null,
+        directories: directoryStore ? directoryStore.list() : [],
+        error: picked.error,
+      };
     }
 
-    const parent = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
-    const dialogOptions = {
-      title,
-      properties: ['openDirectory'],
-    };
-    const result = parent
-      ? await dialog.showOpenDialog(parent, dialogOptions)
-      : await dialog.showOpenDialog(dialogOptions);
+    try {
+      const directory = directoryStore.add(picked.folderPath);
+      return {
+        canceled: false,
+        directory,
+        directories: directoryStore.list(),
+      };
+    } catch (error) {
+      return {
+        canceled: true,
+        directory: null,
+        directories: directoryStore.list(),
+        error: error instanceof Error ? error.message : 'Unable to add directory',
+      };
+    }
+  });
 
-    if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
-      return { canceled: true, folderPath: null };
+  ipcMain.handle('recallx:remove-directory', (event, dirPath) => {
+    assertTrustedSender(event);
+    if (typeof dirPath !== 'string' || dirPath.trim().length === 0 || dirPath.length > MAX_PATH_LENGTH) {
+      return { ok: false, error: 'Invalid directory path', directories: directoryStore.list() };
+    }
+    const normalized = path.resolve(dirPath.trim());
+    const removed = directoryStore.remove(normalized);
+    selectedFolders.delete(normalized);
+    return { ok: removed, directories: directoryStore.list() };
+  });
+
+  ipcMain.handle('recallx:index-directory', async (event, payload) => {
+    assertTrustedSender(event);
+    if (!isPlainObject(payload) || typeof payload.path !== 'string') {
+      return {
+        ok: false,
+        error: 'Invalid index request payload',
+        directories: directoryStore.list(),
+      };
     }
 
-    const chosenPath = path.resolve(result.filePaths[0]);
-    selectedFolders.add(chosenPath);
-    return { canceled: false, folderPath: chosenPath };
+    const rawPath = payload.path.trim();
+    if (rawPath.length === 0 || rawPath.length > MAX_PATH_LENGTH || rawPath.includes('\0') || !path.isAbsolute(rawPath)) {
+      return {
+        ok: false,
+        error: 'Directory path must be a valid absolute path',
+        directories: directoryStore.list(),
+      };
+    }
+
+    const authorizedEntry = directoryStore.find(rawPath);
+    if (!authorizedEntry) {
+      return {
+        ok: false,
+        error: 'Scanning outside user-selected directories is not allowed',
+        directories: directoryStore.list(),
+      };
+    }
+
+    let project = authorizedEntry.name;
+    if (payload.project !== undefined && payload.project !== null) {
+      if (typeof payload.project !== 'string' || payload.project.trim().length === 0 || payload.project.length > 120) {
+        return {
+          ok: false,
+          error: 'Project name must be a non-empty string up to 120 characters',
+          directories: directoryStore.list(),
+        };
+      }
+      project = payload.project.trim();
+    }
+
+    try {
+      const stats = await fs.promises.stat(authorizedEntry.path);
+      if (!stats.isDirectory()) {
+        const msg = 'Selected directory no longer exists on disk';
+        directoryStore.updateIndexResult(authorizedEntry.path, {
+          lastStatus: 'error',
+          lastError: msg,
+        });
+        return { ok: false, error: msg, directories: directoryStore.list() };
+      }
+    } catch {
+      const msg = 'Selected directory is not accessible';
+      directoryStore.updateIndexResult(authorizedEntry.path, {
+        lastStatus: 'error',
+        lastError: msg,
+      });
+      return { ok: false, error: msg, directories: directoryStore.list() };
+    }
+
+    try {
+      const response = await net.fetch(`${BACKEND_BASE_URL}/projects/index`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: authorizedEntry.path, project }),
+      });
+
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail =
+          (data && typeof data.detail === 'string' && data.detail) ||
+          `Backend indexing failed with HTTP ${response.status}`;
+        directoryStore.updateIndexResult(authorizedEntry.path, {
+          lastStatus: 'error',
+          lastError: detail,
+        });
+        return { ok: false, error: detail, directories: directoryStore.list() };
+      }
+
+      directoryStore.updateIndexResult(authorizedEntry.path, {
+        lastIndexedAt: new Date().toISOString(),
+        lastStatus: typeof data?.status === 'string' ? data.status : 'indexed',
+        indexedFiles: typeof data?.indexed_files === 'number' ? data.indexed_files : null,
+        lastError: typeof data?.error === 'string' ? data.error : null,
+      });
+
+      return { ok: true, result: data, directories: directoryStore.list() };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Unable to reach RecallX backend';
+      directoryStore.updateIndexResult(authorizedEntry.path, {
+        lastStatus: 'error',
+        lastError: msg,
+      });
+      return { ok: false, error: msg, directories: directoryStore.list() };
+    }
   });
 
   ipcMain.handle('recallx:open-file', async (event, filePath) => {
@@ -385,6 +536,9 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    directoryStore = new DirectoryStore(
+      path.join(app.getPath('userData'), 'authorized-directories.json'),
+    );
     configureSecurityHeaders();
     registerIpcHandlers();
 

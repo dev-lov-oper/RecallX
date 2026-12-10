@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { BackendLifecycleState } from '../vite-env.d.ts';
+import type { AuthorizedDirectory, BackendLifecycleState } from '../vite-env.d.ts';
 
 export default function App() {
   const desktopBridge = window.recallx;
@@ -7,7 +7,19 @@ export default function App() {
   const [backendMessage, setBackendMessage] = useState<string>('Starting RecallX backend...');
   const [backendError, setBackendError] = useState<string | null>(null);
   const [indexedChunks, setIndexedChunks] = useState<number | null>(null);
-  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  const [directories, setDirectories] = useState<AuthorizedDirectory[]>([]);
+  const [indexingPath, setIndexingPath] = useState<string | null>(null);
+  const [directoryActionError, setDirectoryActionError] = useState<string | null>(null);
+
+  const loadDirectories = useCallback(async () => {
+    if (!desktopBridge) {
+      return;
+    }
+    const response = await desktopBridge.listDirectories();
+    if (response.ok) {
+      setDirectories(response.directories);
+    }
+  }, [desktopBridge]);
 
   const checkHealth = useCallback(async () => {
     try {
@@ -53,18 +65,60 @@ export default function App() {
     setIndexedChunks(status.indexedChunks);
   }, [desktopBridge]);
 
-  const handleSelectFolder = useCallback(async () => {
+  const handleAddDirectory = useCallback(async () => {
     if (!desktopBridge) {
       return;
     }
-    const result = await desktopBridge.selectFolder({ title: 'Select Folder to Index in RecallX' });
-    if (!result.canceled && result.folderPath) {
-      setSelectedFolder(result.folderPath);
+    setDirectoryActionError(null);
+    const response = await desktopBridge.addDirectory({
+      title: 'Select Directory to Index in RecallX',
+    });
+    if (response.error) {
+      setDirectoryActionError(response.error);
     }
+    setDirectories(response.directories);
   }, [desktopBridge]);
+
+  const handleRemoveDirectory = useCallback(
+    async (dirPath: string) => {
+      if (!desktopBridge) {
+        return;
+      }
+      setDirectoryActionError(null);
+      const response = await desktopBridge.removeDirectory(dirPath);
+      if (!response.ok && response.error) {
+        setDirectoryActionError(response.error);
+      }
+      setDirectories(response.directories);
+    },
+    [desktopBridge],
+  );
+
+  const handleIndexDirectory = useCallback(
+    async (dir: AuthorizedDirectory) => {
+      if (!desktopBridge) {
+        return;
+      }
+      setDirectoryActionError(null);
+      setIndexingPath(dir.path);
+      try {
+        const response = await desktopBridge.indexDirectory(dir.path, dir.name);
+        setDirectories(response.directories);
+        if (!response.ok && response.error) {
+          setDirectoryActionError(response.error);
+        } else {
+          await checkHealth();
+        }
+      } finally {
+        setIndexingPath(null);
+      }
+    },
+    [desktopBridge, checkHealth],
+  );
 
   useEffect(() => {
     void checkHealth();
+    void loadDirectories();
     if (!desktopBridge) {
       return;
     }
@@ -74,7 +128,7 @@ export default function App() {
       setBackendError(status.error);
       setIndexedChunks(status.indexedChunks);
     });
-  }, [desktopBridge, checkHealth]);
+  }, [desktopBridge, checkHealth, loadDirectories]);
 
   const statusLabel =
     backendState === 'online'
@@ -121,20 +175,85 @@ export default function App() {
               Refresh Backend Status
             </button>
             {desktopBridge && (
-              <>
-                <button type="button" className="btn" onClick={() => void handleRestartBackend()}>
-                  Restart Backend
-                </button>
-                <button type="button" className="btn" onClick={() => void handleSelectFolder()}>
-                  Select Folder
-                </button>
-              </>
+              <button type="button" className="btn" onClick={() => void handleRestartBackend()}>
+                Restart Backend
+              </button>
             )}
           </div>
-          {selectedFolder && (
+        </section>
+
+        <section className="card">
+          <h2>Authorized Directories</h2>
+          <p>
+            Select folders using the native OS dialog. Only directories in this persisted list can
+            be sent to the RecallX backend for indexing.
+          </p>
+          <div className="actions-row">
+            <button
+              type="button"
+              className="btn"
+              disabled={!desktopBridge}
+              onClick={() => void handleAddDirectory()}
+            >
+              Add Directory
+            </button>
+          </div>
+
+          {!desktopBridge && (
             <p style={{ marginTop: '12px' }}>
-              Selected folder: <code>{selectedFolder}</code>
+              Native directory selection is available when running inside the Electron desktop app.
             </p>
+          )}
+
+          {directoryActionError && (
+            <p className="dir-error" style={{ marginTop: '12px' }}>
+              {directoryActionError}
+            </p>
+          )}
+
+          {desktopBridge && directories.length === 0 && (
+            <p style={{ marginTop: '14px' }}>No directories selected yet.</p>
+          )}
+
+          {directories.length > 0 && (
+            <div className="dir-list">
+              {directories.map((dir) => {
+                const isIndexing = indexingPath === dir.path;
+                return (
+                  <div key={dir.path} className="dir-item">
+                    <div className="dir-info">
+                      <div className="dir-name">{dir.name}</div>
+                      <div className="dir-path">
+                        <code>{dir.path}</code>
+                      </div>
+                      <div className="dir-meta">
+                        Status: <strong>{isIndexing ? 'indexing...' : dir.lastStatus}</strong>
+                        {dir.indexedFiles !== null && ` · ${dir.indexedFiles} files`}
+                      </div>
+                      {dir.lastError && <div className="dir-error">{dir.lastError}</div>}
+                    </div>
+                    <div className="dir-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={isIndexing || backendState !== 'online'}
+                        onClick={() => void handleIndexDirectory(dir)}
+                      >
+                        {isIndexing ? 'Indexing...' : 'Index'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={isIndexing}
+                        onClick={() => void handleRemoveDirectory(dir.path)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
 
