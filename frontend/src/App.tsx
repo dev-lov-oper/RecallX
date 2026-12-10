@@ -1,40 +1,56 @@
 import { useCallback, useEffect, useState } from 'react';
-
-type BackendStatus = 'checking' | 'online' | 'offline';
+import type { BackendLifecycleState } from '../vite-env.d.ts';
 
 export default function App() {
   const desktopBridge = window.recallx;
-  const [backendStatus, setBackendStatus] = useState<BackendStatus>('checking');
-  const [backendMessage, setBackendMessage] = useState<string>('Checking local API at 127.0.0.1:8000...');
+  const [backendState, setBackendState] = useState<BackendLifecycleState>('starting');
+  const [backendMessage, setBackendMessage] = useState<string>('Starting RecallX backend...');
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [indexedChunks, setIndexedChunks] = useState<number | null>(null);
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
 
   const checkHealth = useCallback(async () => {
-    setBackendStatus('checking');
     try {
       if (desktopBridge) {
-        const result = await desktopBridge.pingBackend();
-        if (result.ok) {
-          setBackendStatus('online');
-          setBackendMessage('Connected to RecallX backend (127.0.0.1:8000)');
-        } else {
-          setBackendStatus('offline');
-          setBackendMessage(result.error ?? 'RecallX backend is not running on 127.0.0.1:8000');
-        }
+        const status = await desktopBridge.getBackendStatus();
+        setBackendState(status.state);
+        setBackendMessage(status.message);
+        setBackendError(status.error);
+        setIndexedChunks(status.indexedChunks);
         return;
       }
 
       const response = await fetch('/api/health');
       if (response.ok) {
-        setBackendStatus('online');
+        const data = (await response.json()) as { indexed_chunks?: number };
+        setBackendState('online');
         setBackendMessage('Connected to RecallX backend via Vite dev proxy');
+        setBackendError(null);
+        setIndexedChunks(typeof data.indexed_chunks === 'number' ? data.indexed_chunks : null);
       } else {
-        setBackendStatus('offline');
+        setBackendState('error');
         setBackendMessage(`Backend returned HTTP ${response.status}`);
+        setBackendError(null);
       }
     } catch {
-      setBackendStatus('offline');
+      setBackendState('error');
       setBackendMessage('RecallX backend is not reachable at 127.0.0.1:8000');
+      setBackendError(null);
     }
+  }, [desktopBridge]);
+
+  const handleRestartBackend = useCallback(async () => {
+    if (!desktopBridge) {
+      return;
+    }
+    setBackendState('starting');
+    setBackendMessage('Restarting RecallX backend...');
+    setBackendError(null);
+    const status = await desktopBridge.restartBackend();
+    setBackendState(status.state);
+    setBackendMessage(status.message);
+    setBackendError(status.error);
+    setIndexedChunks(status.indexedChunks);
   }, [desktopBridge]);
 
   const handleSelectFolder = useCallback(async () => {
@@ -49,7 +65,25 @@ export default function App() {
 
   useEffect(() => {
     void checkHealth();
-  }, [checkHealth]);
+    if (!desktopBridge) {
+      return;
+    }
+    return desktopBridge.onBackendStatus((status) => {
+      setBackendState(status.state);
+      setBackendMessage(status.message);
+      setBackendError(status.error);
+      setIndexedChunks(status.indexedChunks);
+    });
+  }, [desktopBridge, checkHealth]);
+
+  const statusLabel =
+    backendState === 'online'
+      ? 'Backend Online'
+      : backendState === 'starting'
+        ? 'Backend Starting'
+        : backendState === 'error'
+          ? 'Backend Error'
+          : 'Backend Stopped';
 
   return (
     <div className="app-shell">
@@ -63,8 +97,8 @@ export default function App() {
         </div>
 
         <div className="status-pill">
-          <span className={`status-dot ${backendStatus === 'online' ? 'online' : ''}`} />
-          <span>{backendStatus === 'online' ? 'Backend Online' : 'Backend Offline'}</span>
+          <span className={`status-dot ${backendState === 'online' ? 'online' : ''}`} />
+          <span>{statusLabel}</span>
         </div>
       </header>
 
@@ -72,14 +106,29 @@ export default function App() {
         <section className="card">
           <h2>Desktop Runtime Ready</h2>
           <p>{backendMessage}</p>
+          {backendError && (
+            <p style={{ marginTop: '8px', color: '#fca5a5' }}>
+              Details: <code>{backendError}</code>
+            </p>
+          )}
+          {indexedChunks !== null && (
+            <p style={{ marginTop: '8px' }}>
+              Indexed chunks: <strong>{indexedChunks}</strong>
+            </p>
+          )}
           <div className="actions-row">
             <button type="button" className="btn" onClick={() => void checkHealth()}>
               Refresh Backend Status
             </button>
             {desktopBridge && (
-              <button type="button" className="btn" onClick={() => void handleSelectFolder()}>
-                Select Folder
-              </button>
+              <>
+                <button type="button" className="btn" onClick={() => void handleRestartBackend()}>
+                  Restart Backend
+                </button>
+                <button type="button" className="btn" onClick={() => void handleSelectFolder()}>
+                  Select Folder
+                </button>
+              </>
             )}
           </div>
           {selectedFolder && (

@@ -1,9 +1,11 @@
 const { app, BrowserWindow, dialog, ipcMain, net, session, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { BackendManager } = require('./backendManager.cjs');
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
-const BACKEND_BASE_URL = 'http://127.0.0.1:8000';
+const backendManager = new BackendManager();
+const BACKEND_BASE_URL = backendManager.baseUrl;
 const MAX_PATH_LENGTH = 4096;
 const MAX_DIALOG_TITLE_LENGTH = 120;
 
@@ -43,6 +45,7 @@ const BLOCKED_OPEN_EXTENSIONS = new Set([
 ]);
 
 let mainWindow = null;
+let isQuitting = false;
 const selectedFolders = new Set();
 
 function isAllowedAppUrl(targetUrl) {
@@ -171,7 +174,7 @@ function configureSecurityHeaders() {
         responseHeaders: {
           ...details.responseHeaders,
           'Content-Security-Policy': [
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:8000;",
+            `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ${BACKEND_BASE_URL};`,
           ],
         },
       });
@@ -237,23 +240,17 @@ function createMainWindow() {
 function registerIpcHandlers() {
   ipcMain.handle('recallx:ping-backend', async (event) => {
     assertTrustedSender(event);
-    try {
-      const response = await net.fetch(`${BACKEND_BASE_URL}/health`);
-      if (!response.ok) {
-        return {
-          ok: false,
-          status: response.status,
-          error: `Backend returned HTTP ${response.status}`,
-        };
-      }
-      const data = await response.json();
-      return { ok: true, status: response.status, data };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : 'Unable to reach RecallX backend',
-      };
-    }
+    return backendManager.ping();
+  });
+
+  ipcMain.handle('recallx:get-backend-status', (event) => {
+    assertTrustedSender(event);
+    return backendManager.getStatus();
+  });
+
+  ipcMain.handle('recallx:restart-backend', async (event) => {
+    assertTrustedSender(event);
+    return backendManager.restart();
   });
 
   ipcMain.handle('recallx:select-folder', async (event, options) => {
@@ -390,7 +387,15 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(() => {
     configureSecurityHeaders();
     registerIpcHandlers();
+
+    backendManager.on('status', (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('recallx:backend-status', status);
+      }
+    });
+
     mainWindow = createMainWindow();
+    void backendManager.start();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -399,9 +404,26 @@ if (!gotSingleInstanceLock) {
     });
   });
 
+  app.on('before-quit', (event) => {
+    if (isQuitting) {
+      return;
+    }
+    event.preventDefault();
+    isQuitting = true;
+    void backendManager.stop().finally(() => {
+      app.exit(0);
+    });
+  });
+
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
       app.quit();
     }
   });
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      app.quit();
+    });
+  }
 }

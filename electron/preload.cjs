@@ -25,6 +25,21 @@ const recallxBridge = Object.freeze({
 
   pingBackend: () => ipcRenderer.invoke('recallx:ping-backend'),
 
+  getBackendStatus: () => ipcRenderer.invoke('recallx:get-backend-status'),
+
+  restartBackend: () => ipcRenderer.invoke('recallx:restart-backend'),
+
+  onBackendStatus: (callback) => {
+    if (typeof callback !== 'function') {
+      throw new TypeError('callback must be a function');
+    }
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('recallx:backend-status', listener);
+    return () => {
+      ipcRenderer.removeListener('recallx:backend-status', listener);
+    };
+  },
+
   selectFolder: (options) => {
     if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
       return Promise.reject(new TypeError('options must be a plain object'));

@@ -7,6 +7,18 @@ export type RecallXWindowAction =
   | 'toggle-maximize'
   | 'close';
 
+export type BackendLifecycleState = 'stopped' | 'starting' | 'online' | 'error';
+
+export interface BackendLifecycleStatus {
+  readonly state: BackendLifecycleState;
+  readonly message: string;
+  readonly error: string | null;
+  readonly managed: boolean;
+  readonly baseUrl: string;
+  readonly pid: number | null;
+  readonly indexedChunks: number | null;
+}
+
 export interface RecallXDesktopBridge {
   readonly isElectron: boolean;
   readonly platform: string;
@@ -16,6 +28,9 @@ export interface RecallXDesktopBridge {
     readonly node: string;
   };
   pingBackend: () => Promise<{ ok: boolean; status?: number; data?: unknown; error?: string }>;
+  getBackendStatus: () => Promise<BackendLifecycleStatus>;
+  restartBackend: () => Promise<BackendLifecycleStatus>;
+  onBackendStatus: (callback: (status: BackendLifecycleStatus) => void) => () => void;
   selectFolder: (options?: { title?: string }) => Promise<{
     canceled: boolean;
     folderPath: string | null;
