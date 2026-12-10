@@ -31,6 +31,21 @@ class ScannedFile:
     modified_ns: int
 
 
+_WINDOWS_RESERVED_NAMES = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def _is_reserved_windows_name(part: str) -> bool:
+    isreserved = getattr(os.path, "isreserved", None)
+    if isreserved is not None:
+        return bool(isreserved(part))
+    stem = part.rstrip(" .").split(".", 1)[0].casefold()
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
 def scan_directory(root: Path | str, *, strict: bool = False) -> list[ScannedFile]:
     """Return supported files sorted by relative path. An invalid root raises an error."""
     root = Path(root)
@@ -38,7 +53,7 @@ def scan_directory(root: Path | str, *, strict: bool = False) -> list[ScannedFil
         raise ValueError("Select an absolute directory path without '..' components")
     if os.name == "nt" and root.drive.startswith(("\\\\?", "\\\\.")):
         raise ValueError("Select a regular filesystem directory")
-    if os.name == "nt" and any(os.path.isreserved(part) for part in root.parts[1:]):
+    if os.name == "nt" and any(_is_reserved_windows_name(part) for part in root.parts[1:]):
         raise ValueError("Select a regular filesystem directory")
     if any(part.startswith(".") or part.casefold() in EXCLUDED for part in root.parts[1:]):
         raise ValueError("The selected directory is excluded from scanning")

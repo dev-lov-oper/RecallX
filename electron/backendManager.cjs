@@ -6,7 +6,7 @@ const { app, net } = require('electron');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8000;
-const STARTUP_TIMEOUT_MS = 30000;
+const STARTUP_TIMEOUT_MS = 60000;
 const STARTUP_POLL_INTERVAL_MS = 350;
 const HEALTH_CHECK_INTERVAL_MS = 5000;
 const SHUTDOWN_TIMEOUT_MS = 4000;
@@ -44,8 +44,8 @@ function resolveBackendRoot() {
 }
 
 function resolvePythonExecutable(backendRoot) {
-  if (process.env.RECALLX_PYTHON && fileExists(process.env.RECALLX_PYTHON)) {
-    return { command: process.env.RECALLX_PYTHON, prefixArgs: [] };
+  if (process.env.RECALLX_PYTHON && process.env.RECALLX_PYTHON.trim().length > 0) {
+    return { command: process.env.RECALLX_PYTHON.trim(), prefixArgs: [] };
   }
 
   const isWin = process.platform === 'win32';
@@ -413,14 +413,19 @@ class BackendManager extends EventEmitter {
 
     if (timedOut && child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'win32' && child.pid) {
-        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
+        await new Promise((resolve) => {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.once('exit', () => resolve());
+          killer.once('error', () => resolve());
+          setTimeout(resolve, 2000);
         });
       } else {
         child.kill('SIGKILL');
       }
-      await Promise.race([exitPromise, sleep(1000)]);
+      await Promise.race([exitPromise, sleep(1500)]);
     }
 
     this.child = null;
