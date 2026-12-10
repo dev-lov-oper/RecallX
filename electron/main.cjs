@@ -199,6 +199,17 @@ function isAllowedExternalUrl(rawUrl) {
   }
 }
 
+const PREVIEW_IMAGE_MIME_TYPES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+const MAX_IMAGE_PREVIEW_BYTES = 15 * 1024 * 1024;
+const MAX_PDF_PREVIEW_BYTES = 30 * 1024 * 1024;
+
 function configureSecurityHeaders() {
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     if (!DEV_SERVER_URL && details.url.startsWith('file://')) {
@@ -206,7 +217,7 @@ function configureSecurityHeaders() {
         responseHeaders: {
           ...details.responseHeaders,
           'Content-Security-Policy': [
-            `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ${BACKEND_BASE_URL};`,
+            `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'self' blob:; connect-src 'self' ${BACKEND_BASE_URL};`,
           ],
         },
       });
@@ -564,6 +575,38 @@ function registerIpcHandlers() {
 
     shell.showItemInFolder(validation.resolvedPath);
     return { ok: true };
+  });
+
+  ipcMain.handle('recallx:read-file-preview-data', async (event, filePath) => {
+    assertTrustedSender(event);
+    const validation = await validateAllowedFilePath(filePath);
+    if (!validation.ok) {
+      return { ok: false, error: validation.error };
+    }
+
+    const ext = path.extname(validation.resolvedPath).toLowerCase();
+    const isPdf = ext === '.pdf';
+    const imageMime = PREVIEW_IMAGE_MIME_TYPES[ext];
+    if (!isPdf && !imageMime) {
+      return { ok: false, error: `Binary preview is not supported for ${ext || 'this'} files` };
+    }
+
+    const maxBytes = isPdf ? MAX_PDF_PREVIEW_BYTES : MAX_IMAGE_PREVIEW_BYTES;
+    const stats = await fs.promises.stat(validation.resolvedPath);
+    if (stats.size > maxBytes) {
+      return {
+        ok: false,
+        error: `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB preview limit`,
+      };
+    }
+
+    const bytes = await fs.promises.readFile(validation.resolvedPath);
+    return {
+      ok: true,
+      kind: isPdf ? 'pdf' : 'image',
+      mimeType: isPdf ? 'application/pdf' : imageMime,
+      base64: bytes.toString('base64'),
+    };
   });
 
   ipcMain.handle('recallx:get-app-info', (event) => {

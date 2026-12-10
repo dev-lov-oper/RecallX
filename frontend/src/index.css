@@ -466,3 +466,160 @@ body,
   color: #e2e8f0;
   word-break: break-all;
 }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(5, 8, 14, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 960px;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--surface-border);
+}
+
+.modal-title-group {
+  min-width: 0;
+  flex: 1;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.modal-subtitle {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.modal-body {
+  padding: 18px 20px;
+  overflow: auto;
+  flex: 1;
+}
+
+.preview-image-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+}
+
+.preview-image {
+  max-width: 100%;
+  max-height: 64vh;
+  border-radius: 8px;
+  border: 1px solid var(--surface-border);
+}
+
+.preview-ocr-box {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(11, 15, 23, 0.65);
+  border: 1px solid var(--surface-border);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.preview-pdf-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.preview-pdf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.pdf-page-input {
+  width: 72px;
+  min-width: 72px;
+  padding: 4px 8px;
+  margin-left: 6px;
+}
+
+.preview-meta-note {
+  font-size: 12px;
+}
+
+.preview-pdf-frame {
+  width: 100%;
+  height: 66vh;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: #0b0f17;
+}
+
+.preview-code-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.preview-code-pre {
+  margin: 0;
+  padding: 10px 0;
+  border-radius: 8px;
+  background: rgba(11, 15, 23, 0.78);
+  border: 1px solid var(--surface-border);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.preview-code-line {
+  display: flex;
+  padding: 0 12px;
+}
+
+.preview-code-line.target-line {
+  background: rgba(79, 140, 255, 0.16);
+}
+
+.preview-line-num {
+  width: 48px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  user-select: none;
+  text-align: right;
+  padding-right: 12px;
+}
+
+.preview-line-text {
+  white-space: pre;
+}

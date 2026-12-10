@@ -157,3 +157,29 @@ export interface VisualSearchResponse {
   offset: number;
   has_more: boolean;
 }
+
+export interface FilePreviewResponse {
+  file_id: string;
+  directory_id: number;
+  project: string;
+  path: string;
+  relative_path: string;
+  file_name: string;
+  kind: string;
+  extension: string;
+  modified_ns: number;
+  chunk_number: number | null;
+  start_char: number;
+  end_char: number;
+  start_line: number;
+  end_line: number;
+  target_line: number;
+  total_chars: number;
+  total_lines: number;
+  truncated_before: boolean;
+  truncated_after: boolean;
+  stale: boolean;
+  content: string;
+  highlighted_content: string;
+  highlights: HighlightSpan[];
+}

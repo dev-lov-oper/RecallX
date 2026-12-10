@@ -295,6 +295,7 @@ function collectMetadataEntries(item: NormalizedSearchResult): Array<[string, st
 interface SearchResultCardProps {
   item: NormalizedSearchResult;
   canOpenFiles: boolean;
+  onPreviewFile: (item: NormalizedSearchResult) => void;
   onOpenFile: (path: string) => void;
   onRevealFile: (path: string) => void;
 }
@@ -302,6 +303,7 @@ interface SearchResultCardProps {
 export function SearchResultCard({
   item,
   canOpenFiles,
+  onPreviewFile,
   onOpenFile,
   onRevealFile,
 }: SearchResultCardProps) {
@@ -336,16 +338,21 @@ export function SearchResultCard({
               <span className="score-tag">OCR {(item.ocrConfidence * 100).toFixed(0)}%</span>
             )}
           </div>
-          {canOpenFiles && (
-            <div className="dir-actions">
-              <button type="button" className="btn" onClick={() => onOpenFile(item.path)}>
-                Open
-              </button>
-              <button type="button" className="btn" onClick={() => onRevealFile(item.path)}>
-                Reveal
-              </button>
-            </div>
-          )}
+          <div className="dir-actions">
+            <button type="button" className="btn" onClick={() => onPreviewFile(item)}>
+              Preview
+            </button>
+            {canOpenFiles && (
+              <>
+                <button type="button" className="btn" onClick={() => onOpenFile(item.path)}>
+                  Open Original
+                </button>
+                <button type="button" className="btn" onClick={() => onRevealFile(item.path)}>
+                  Reveal
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

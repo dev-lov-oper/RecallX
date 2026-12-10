@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, recallxApi } from '../services/api.ts';
+import { FilePreviewModal } from './FilePreviewModal.tsx';
 import {
   fromMultimodalResult,
   fromSearchResult,
@@ -35,6 +36,7 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
   const [results, setResults] = useState<NormalizedSearchResult[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [fileActionError, setFileActionError] = useState<string | null>(null);
+  const [previewItem, setPreviewItem] = useState<NormalizedSearchResult | null>(null);
 
   const hasActiveFilters = Boolean(
     projectFilter || directoryFilter.trim() || categoryFilter || extensionFilter.trim(),
@@ -299,6 +301,18 @@ export function SearchPanel({ backendState, projects }: SearchPanelProps) {
         <SearchResultList
           results={results}
           canOpenFiles={Boolean(desktopBridge)}
+          onPreviewFile={(item) => setPreviewItem(item)}
+          onOpenFile={(path) => void handleOpenFile(path)}
+          onRevealFile={(path) => void handleRevealFile(path)}
+        />
+      )}
+
+      {previewItem && (
+        <FilePreviewModal
+          item={previewItem}
+          query={query}
+          canOpenFiles={Boolean(desktopBridge)}
+          onClose={() => setPreviewItem(null)}
           onOpenFile={(path) => void handleOpenFile(path)}
           onRevealFile={(path) => void handleRevealFile(path)}
         />

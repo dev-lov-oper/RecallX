@@ -99,6 +99,11 @@ const recallxBridge = Object.freeze({
     return ipcRenderer.invoke('recallx:reveal-file', filePath);
   },
 
+  readFilePreviewData: (filePath) => {
+    assertNonEmptyString(filePath, 'filePath');
+    return ipcRenderer.invoke('recallx:read-file-preview-data', filePath);
+  },
+
   getAppInfo: () => ipcRenderer.invoke('recallx:get-app-info'),
 
   windowControl: (action) => {

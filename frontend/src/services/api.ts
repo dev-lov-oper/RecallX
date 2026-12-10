@@ -1,4 +1,5 @@
 import type {
+  FilePreviewResponse,
   HealthResponse,
   IndexProjectResponse,
   MultimodalSearchResponse,
@@ -229,5 +230,44 @@ export const recallxApi = {
   ): Promise<unknown> {
     const encoded = encodeURIComponent(query);
     return request<unknown>(`/suggestions?q=${encoded}`, { ...options, method: 'GET' });
+  },
+
+  getFilePreview(
+    fileId: string,
+    params: {
+      chunk_number?: number | null;
+      start_char?: number | null;
+      end_char?: number | null;
+      query?: string;
+      max_chars?: number;
+      context_chars?: number;
+    } = {},
+    options?: Pick<RequestOptions, 'timeoutMs' | 'signal'>,
+  ): Promise<FilePreviewResponse> {
+    const search = new URLSearchParams();
+    if (typeof params.chunk_number === 'number') {
+      search.set('chunk_number', String(params.chunk_number));
+    }
+    if (typeof params.start_char === 'number') {
+      search.set('start_char', String(params.start_char));
+    }
+    if (typeof params.end_char === 'number') {
+      search.set('end_char', String(params.end_char));
+    }
+    if (params.query && params.query.trim()) {
+      search.set('query', params.query.trim());
+    }
+    if (typeof params.max_chars === 'number') {
+      search.set('max_chars', String(params.max_chars));
+    }
+    if (typeof params.context_chars === 'number') {
+      search.set('context_chars', String(params.context_chars));
+    }
+    const qs = search.toString();
+    const encodedId = encodeURIComponent(fileId);
+    return request<FilePreviewResponse>(
+      `/files/${encodedId}/preview${qs ? `?${qs}` : ''}`,
+      { ...options, method: 'GET' },
+    );
   },
 };

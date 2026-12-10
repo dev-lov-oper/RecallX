@@ -83,6 +83,13 @@ export interface RecallXDesktopBridge {
   }>;
   openFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   revealFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  readFilePreviewData: (filePath: string) => Promise<{
+    ok: boolean;
+    kind?: 'pdf' | 'image';
+    mimeType?: string;
+    base64?: string;
+    error?: string;
+  }>;
   getAppInfo: () => Promise<{
     name: string;
     version: string;

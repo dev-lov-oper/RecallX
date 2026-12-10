@@ -3,6 +3,7 @@ import { SearchResultCard, type NormalizedSearchResult } from './SearchResultCar
 interface SearchResultListProps {
   results: NormalizedSearchResult[];
   canOpenFiles: boolean;
+  onPreviewFile: (item: NormalizedSearchResult) => void;
   onOpenFile: (path: string) => void;
   onRevealFile: (path: string) => void;
 }
@@ -10,6 +11,7 @@ interface SearchResultListProps {
 export function SearchResultList({
   results,
   canOpenFiles,
+  onPreviewFile,
   onOpenFile,
   onRevealFile,
 }: SearchResultListProps) {
@@ -20,6 +22,7 @@ export function SearchResultList({
           key={item.key}
           item={item}
           canOpenFiles={canOpenFiles}
+          onPreviewFile={onPreviewFile}
           onOpenFile={onOpenFile}
           onRevealFile={onRevealFile}
         />
