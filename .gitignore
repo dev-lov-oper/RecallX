@@ -8,6 +8,9 @@ __pycache__/
 htmlcov/
 build/
 dist/
+dist-electron/
+release/
+node_modules/
 *.egg-info/
 
 # Local configuration and RecallX index data
