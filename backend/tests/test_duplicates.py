@@ -133,7 +133,8 @@ class DuplicateDetectionTest(TestCase):
                 visual_store=self.visual_store,
             )
             self.assertEqual(len(extract_calls), 5)
-            self.assertEqual(len(text_embed_calls), 5)
+            calls_after_a = len(text_embed_calls)
+            self.assertGreaterEqual(calls_after_a, 1)
             self.assertEqual(clip_embed_calls, 1)
 
             # Indexing identical copies in ProjectBeta must NOT re-extract or re-embed
@@ -148,7 +149,7 @@ class DuplicateDetectionTest(TestCase):
                 visual_store=self.visual_store,
             )
             self.assertEqual(len(extract_calls), 5)
-            self.assertEqual(len(text_embed_calls), 5)
+            self.assertEqual(len(text_embed_calls), calls_after_a)
             self.assertEqual(clip_embed_calls, 1)
 
         rows_a = {r["relative_path"]: r for r in self.catalog.files(dir_a)}

@@ -162,7 +162,7 @@ class TextChunkStore:
     def count(self) -> int:
         return self._collection.count() + self._ocr_collection.count()
 
-    def upsert(self, items: Iterable[EmbeddedChunk], *, sha256: str | None = None) -> None:
+    def upsert(self, items: Iterable[EmbeddedChunk], *, sha256: str | dict[str, str] | None = None) -> None:
         """Insert or update chunks, routing image OCR chunks to the dedicated image_ocr collection."""
         for batch in batched(items, self._batch_size):
             text_batch: list[EmbeddedChunk] = []
@@ -178,10 +178,13 @@ class TextChunkStore:
                 (self._ocr_collection, ocr_batch),
             ):
                 if target_batch:
-                    metadatas = [
-                        ({**_metadata(item.chunk), "sha256": sha256} if sha256 else _metadata(item.chunk))
-                        for item in target_batch
-                    ]
+                    metadatas = []
+                    for item in target_batch:
+                        meta = _metadata(item.chunk)
+                        digest = sha256.get(str(item.chunk.file_id)) if isinstance(sha256, dict) else sha256
+                        if digest:
+                            meta = {**meta, "sha256": digest}
+                        metadatas.append(meta)
                     collection.upsert(
                         ids=[_id(item.chunk.file_id, item.chunk.chunk_number) for item in target_batch],
                         documents=[item.chunk.text for item in target_batch],

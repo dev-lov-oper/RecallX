@@ -129,6 +129,10 @@ class KeywordChunkStore:
         db = sqlite3.connect(self.database, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA cache_size=-16384")
+        db.execute("PRAGMA mmap_size=67108864")
         return db
 
     def count(self) -> int:

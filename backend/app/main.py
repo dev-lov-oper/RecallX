@@ -1,8 +1,10 @@
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 from dataclasses import asdict
 
@@ -323,6 +325,22 @@ class WatcherStatusResponse(BaseModel):
     last_error: str | None = None
 
 
+class IndexJobStatusResponse(BaseModel):
+    job_id: str
+    path: str
+    project: str | None = None
+    status: Literal["queued", "running", "completed", "completed_with_errors", "failed"]
+    directory_id: int | None = None
+    completed: int = 0
+    total: int = 0
+    errors: int = 0
+    new: int = 0
+    modified: int = 0
+    deleted: int = 0
+    unchanged: int = 0
+    error: str | None = None
+
+
 class FileMetadataResponse(BaseModel):
     file_id: str
     directory_id: int
@@ -425,12 +443,17 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
                 visual_store=visual_store,
             )
             app.state.watcher = watcher
+            app.state.index_jobs = {}
+            app.state.index_jobs_lock = Lock()
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RecallX-IndexJob")
+            app.state.index_executor = executor
             if enable_watcher:
                 watcher.start()
             try:
                 yield
             finally:
                 watcher.stop()
+                executor.shutdown(wait=True, cancel_futures=False)
 
     app = FastAPI(title="RecallX API", lifespan=lifespan)
 
@@ -563,6 +586,107 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
         if watcher is None:
             raise HTTPException(503, "RecallX directory watcher service is not initialized.")
         return WatcherStatusResponse(**watcher.status())
+
+    @app.post("/projects/index/async", status_code=202)
+    def index_project_async(request: IndexProjectRequest) -> IndexJobStatusResponse:
+        get_encoder, catalog, vectors = resources()
+        get_clip, visual = visual_resources()
+        target = Path(request.path)
+        if not target.is_dir():
+            raise HTTPException(422, f"Directory does not exist: {request.path}")
+        executor = getattr(app.state, "index_executor", None)
+        jobs = getattr(app.state, "index_jobs", None)
+        jobs_lock = getattr(app.state, "index_jobs_lock", None)
+        if executor is None or jobs is None or jobs_lock is None:
+            raise HTTPException(503, "RecallX background indexing service is not initialized.")
+
+        job_id = uuid4().hex
+        initial = {
+            "job_id": job_id,
+            "path": str(target),
+            "project": request.project,
+            "status": "queued",
+            "directory_id": None,
+            "completed": 0,
+            "total": 0,
+            "errors": 0,
+            "new": 0,
+            "modified": 0,
+            "deleted": 0,
+            "unchanged": 0,
+            "error": None,
+        }
+        with jobs_lock:
+            jobs[job_id] = dict(initial)
+
+        def run_job() -> None:
+            watcher = getattr(app.state, "watcher", None)
+            lock = watcher.root_lock(target) if watcher is not None else Lock()
+
+            def track(event) -> None:
+                with jobs_lock:
+                    entry = jobs[job_id]
+                    entry["status"] = (
+                        "completed_with_errors"
+                        if event.stage == "completed_with_errors"
+                        else "completed"
+                        if event.stage == "completed"
+                        else "failed"
+                        if event.stage in ("failed", "superseded")
+                        else "running"
+                    )
+                    entry["directory_id"] = event.directory_id
+                    entry["completed"] = event.completed
+                    entry["total"] = event.total
+                    entry["errors"] = event.errors
+                    entry["new"] = event.new
+                    entry["modified"] = event.modified
+                    entry["deleted"] = event.deleted
+                    entry["unchanged"] = event.unchanged
+                    if event.error is not None:
+                        entry["error"] = event.error
+
+            with lock:
+                try:
+                    directory_id = index_directory(
+                        target,
+                        catalog,
+                        get_encoder(),
+                        vectors,
+                        project=request.project,
+                        keywords=keyword_store(),
+                        clip_embedder=get_clip,
+                        visual_store=visual,
+                        on_progress=track,
+                    )
+                    with jobs_lock:
+                        jobs[job_id]["directory_id"] = directory_id
+                        if jobs[job_id]["status"] in ("queued", "running"):
+                            jobs[job_id]["status"] = (
+                                "completed_with_errors" if jobs[job_id]["errors"] else "completed"
+                            )
+                except Exception as exc:
+                    with jobs_lock:
+                        jobs[job_id]["status"] = "failed"
+                        jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+                    return
+            if watcher is not None and getattr(watcher, "_running", False):
+                watcher.watch_directory(target)
+
+        executor.submit(run_job)
+        return IndexJobStatusResponse(**initial)
+
+    @app.get("/projects/index/jobs/{job_id}")
+    def get_index_job(job_id: str) -> IndexJobStatusResponse:
+        jobs = getattr(app.state, "index_jobs", None)
+        jobs_lock = getattr(app.state, "index_jobs_lock", None)
+        if jobs is None or jobs_lock is None:
+            raise HTTPException(503, "RecallX background indexing service is not initialized.")
+        with jobs_lock:
+            entry = jobs.get(job_id)
+            if entry is None:
+                raise HTTPException(404, f"Indexing job {job_id} was not found.")
+            return IndexJobStatusResponse(**entry)
 
     @app.post("/search")
     def search_chunks(request: SearchRequest) -> SearchResponse:

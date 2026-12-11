@@ -17,6 +17,11 @@ _ENGINE_LOCK = Lock()
 _DEFAULT_ENGINE = None
 
 
+def is_ocr_engine_loaded() -> bool:
+    """Return True if the process-wide PaddleOCR engine has been initialized."""
+    return _DEFAULT_ENGINE is not None
+
+
 def _get_default_engine():
     global _DEFAULT_ENGINE
     with _ENGINE_LOCK:

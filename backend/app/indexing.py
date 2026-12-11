@@ -81,7 +81,7 @@ def _sync_visual_record(db, directory_id: int, project_name: str, file_id: str, 
     )
 
 
-def _upsert_vectors(vectors, items, *, sha256_digest: str | None = None) -> None:
+def _upsert_vectors(vectors, items, *, sha256_digest: str | dict[str, str] | None = None) -> None:
     if sha256_digest and "sha256" in signature(vectors.upsert).parameters:
         vectors.upsert(items, sha256=sha256_digest)
     else:
@@ -363,11 +363,14 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
                     keywords: KeywordChunkStore | None = None,
                     clip_embedder=None,
                     visual_store: VisualImageStore | None = None,
+                    batch_size: int = 32,
                     on_progress: Callable[[IndexProgress], None] | None = None) -> int:
     """Refresh one root, emitting snapshots before and after each file operation."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("Select an absolute directory path without '..' components")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     if keywords is None:
         keywords = KeywordChunkStore(catalog.database)
     run = catalog.start(root, project=project)
@@ -414,14 +417,155 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
         removed = [row for row in existing_rows
                    if row["status"] != "removed" and Path(row["relative_path"]) not in paths]
         report(stage="indexing", total=len(discovered) + len(removed))
+        pending_batch: list[tuple[str, object, bytes, str, str, object, list]] = []
+        pending_chunks = 0
+        batch_digests: set[str] = set()
+
+        def flush_batch() -> None:
+            nonlocal pending_chunks
+            if not pending_batch:
+                return
+            batch_items = list(pending_batch)
+            pending_batch.clear()
+            batch_digests.clear()
+            pending_chunks = 0
+            try:
+                all_chunks = [chunk for item in batch_items for chunk in item[6]]
+                embedded = list(embedder.embed_chunks(all_chunks))
+                digest_map = {item[0]: item[3] for item in batch_items}
+                with catalog.write(run) as db:
+                    for b_file_id, b_file, _, _, _, b_extraction, b_chunks in batch_items:
+                        db.execute("DELETE FROM docx_documents WHERE file_id=?", (b_file_id,))
+                        db.execute("DELETE FROM pdf_documents WHERE file_id=?", (b_file_id,))
+                        db.execute("DELETE FROM ocr_documents WHERE file_id=?", (b_file_id,))
+                        db.execute("DELETE FROM visual_images WHERE file_id=?", (b_file_id,))
+                        if b_extraction.docx_metadata is not None:
+                            db.execute(
+                                "INSERT INTO docx_documents(file_id,metadata_json) VALUES (?,?)",
+                                (b_file_id, json.dumps(b_extraction.docx_metadata)),
+                            )
+                            db.executemany(
+                                "INSERT INTO docx_blocks(file_id,start_char,end_char,block_json) VALUES (?,?,?,?)",
+                                ((b_file_id, b.start, b.end, json.dumps(asdict(b))) for b in b_extraction.docx_blocks),
+                            )
+                        if b_extraction.pdf_metadata is not None:
+                            db.execute(
+                                "INSERT INTO pdf_documents VALUES (?,?)",
+                                (b_file_id, json.dumps(b_extraction.pdf_metadata)),
+                            )
+                            db.executemany(
+                                "INSERT INTO pdf_pages(file_id,start_char,end_char,page_number,ocr_used,ocr_confidence) VALUES (?,?,?,?,?,?)",
+                                (
+                                    (b_file_id, p.start, p.end, p.number, int(p.ocr_used), p.ocr_confidence)
+                                    for p in b_extraction.pages
+                                ),
+                            )
+                        vectors.delete_file(b_file_id)
+                        if keywords is not None:
+                            keywords.replace_file(b_file_id, b_file, b_chunks, db=db)
+                    _upsert_vectors(vectors, embedded, sha256_digest=digest_map)
+                    db.executemany(
+                        "UPDATE files SET status='indexed',error=NULL,duplicate_of=NULL WHERE id=?",
+                        ((item[0],) for item in batch_items),
+                    )
+                for item in batch_items:
+                    finished_file("indexed", None, item[4])
+            except SupersededRun:
+                raise
+            except Exception:
+                for b_file_id, b_file, b_data, b_digest, b_change_kind, _, _ in batch_items:
+                    status, error = _publish(
+                        catalog, run, b_file_id, vectors, b_file, b_data, embedder,
+                        keywords=keywords, digest=b_digest, project_name=project_name,
+                        clip_embedder=clip_embedder, visual_store=visual_store,
+                    )
+                    finished_file(status, error, b_change_kind)
+
         for file in discovered:
             report(path=file.relative_path, outcome=None, error=None)
-            finished_file(*_index_file(
-                file, catalog, run, embedder, vectors, keywords=keywords, fts_file_ids=fts_file_ids,
-                project_name=project_name, clip_embedder=clip_embedder,
-                visual_store=visual_store, visual_file_ids=visual_file_ids,
-                vector_file_ids=vector_file_ids, indexed_ids=indexed_ids,
-            ))
+            if batch_size <= 1 or file.kind == "image":
+                flush_batch()
+                finished_file(*_index_file(
+                    file, catalog, run, embedder, vectors, keywords=keywords, fts_file_ids=fts_file_ids,
+                    project_name=project_name, clip_embedder=clip_embedder,
+                    visual_store=visual_store, visual_file_ids=visual_file_ids,
+                    vector_file_ids=vector_file_ids, indexed_ids=indexed_ids,
+                ))
+                continue
+
+            try:
+                data = read_regular_file(file.path, expected_stat=(file.size_bytes, file.modified_ns))
+            except OSError as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                catalog.observe(run, file, None, error)
+                finished_file("error", error, "error")
+                continue
+
+            digest = sha256(data).hexdigest()
+            file_id, pending, change_kind = catalog.observe_change(run, file, digest)
+            if not pending:
+                if keywords is not None and fts_file_ids is not None and file_id not in fts_file_ids:
+                    _backfill_keywords(file, data, catalog, run, file_id, keywords)
+                if (
+                    vector_file_ids is not None
+                    and indexed_ids is not None
+                    and file_id in indexed_ids
+                    and file_id not in vector_file_ids
+                ):
+                    _backfill_vectors(file, data, digest, file_id, embedder, vectors)
+                finished_file("unchanged", None, "unchanged")
+                continue
+
+            has_cached_vectors = (
+                hasattr(vectors, "get_by_sha256")
+                and isinstance(vectors.get_by_sha256(digest, kind=file.kind), list)
+                and len(vectors.get_by_sha256(digest, kind=file.kind)) > 0
+            )
+            if (
+                digest in batch_digests
+                or has_cached_vectors
+                or catalog.find_duplicate_donor(digest, exclude_file_id=file_id) is not None
+            ):
+                flush_batch()
+                status, error = _publish(
+                    catalog, run, file_id, vectors, file, data, embedder,
+                    keywords=keywords, digest=digest, project_name=project_name,
+                    clip_embedder=clip_embedder, visual_store=visual_store,
+                )
+                finished_file(status, error, change_kind)
+                continue
+
+            try:
+                extraction = extract_bytes(file, data)
+            except Exception:
+                extraction = None
+
+            if extraction is None or extraction.status not in ("ok", "partial"):
+                status, error = _publish(
+                    catalog, run, file_id, vectors, file, data, embedder,
+                    keywords=keywords, digest=digest, project_name=project_name,
+                    clip_embedder=clip_embedder, visual_store=visual_store,
+                )
+                finished_file(status, error, change_kind)
+                continue
+
+            chunks = list(chunk_text(file, extraction, file_id=file_id))
+            if not chunks:
+                status, error = _publish(
+                    catalog, run, file_id, vectors, file, data, embedder,
+                    keywords=keywords, digest=digest, project_name=project_name,
+                    clip_embedder=clip_embedder, visual_store=visual_store,
+                )
+                finished_file(status, error, change_kind)
+                continue
+
+            pending_batch.append((file_id, file, data, digest, change_kind, extraction, chunks))
+            batch_digests.add(digest)
+            pending_chunks += len(chunks)
+            if pending_chunks >= batch_size:
+                flush_batch()
+
+        flush_batch()
         for row in removed:
             report(stage="removing", path=Path(row["relative_path"]), outcome=None, error=None)
             with catalog.write(run) as db:

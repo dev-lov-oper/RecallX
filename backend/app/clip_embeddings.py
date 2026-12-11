@@ -1,11 +1,13 @@
 """Local CPU CLIP image and text embeddings in a shared visual-semantic space."""
 
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import batched
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -17,6 +19,31 @@ from .scanner import ScannedFile
 CLIP_MODEL_ID = "sentence-transformers/clip-ViT-B-32"
 CLIP_MODEL_REVISION = "327ab6726d33c0e22f920c83f2ff9e4bd38ca37f"
 CLIP_EMBEDDING_DIM = 512
+
+_CLIP_LOCK = Lock()
+_CLIP_CACHE: dict[tuple[str, str, bool], SentenceTransformer] = {}
+
+
+def _get_clip_model(local_files_only: bool) -> SentenceTransformer:
+    if not isinstance(SentenceTransformer, type):
+        return SentenceTransformer(
+            CLIP_MODEL_ID,
+            revision=CLIP_MODEL_REVISION,
+            device="cpu",
+            local_files_only=local_files_only,
+        )
+    key = (CLIP_MODEL_ID, CLIP_MODEL_REVISION, local_files_only)
+    with _CLIP_LOCK:
+        model = _CLIP_CACHE.get(key)
+        if model is None:
+            model = SentenceTransformer(
+                CLIP_MODEL_ID,
+                revision=CLIP_MODEL_REVISION,
+                device="cpu",
+                local_files_only=local_files_only,
+            )
+            _CLIP_CACHE[key] = model
+        return model
 
 
 @dataclass(frozen=True)
@@ -96,16 +123,14 @@ class ClipEmbedder:
     model_revision = CLIP_MODEL_REVISION
     embedding_dimension = CLIP_EMBEDDING_DIM
 
-    def __init__(self, batch_size: int = 16, *, local_files_only: bool = False):
+    def __init__(self, batch_size: int = 16, *, local_files_only: bool = False, query_cache_size: int = 256):
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         self._batch_size = batch_size
-        self._model = SentenceTransformer(
-            CLIP_MODEL_ID,
-            revision=CLIP_MODEL_REVISION,
-            device="cpu",
-            local_files_only=local_files_only,
-        )
+        self._model = _get_clip_model(local_files_only)
+        self._query_cache_size = max(0, int(query_cache_size))
+        self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._query_lock = Lock()
 
     def _encode_batch(self, inputs: list) -> list[list[float]]:
         vectors = self._model.encode(
@@ -152,7 +177,20 @@ class ClipEmbedder:
         """Encode a natural-language text query into the shared 512-d CLIP space."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must contain text")
-        return self._encode_batch([query.strip()])[0]
+        normalized = query.strip()
+        if self._query_cache_size > 0:
+            with self._query_lock:
+                cached = self._query_cache.get(normalized)
+                if cached is not None:
+                    self._query_cache.move_to_end(normalized)
+                    return list(cached)
+        vector = self._encode_batch([normalized])[0]
+        if self._query_cache_size > 0:
+            with self._query_lock:
+                self._query_cache[normalized] = list(vector)
+                if len(self._query_cache) > self._query_cache_size:
+                    self._query_cache.popitem(last=False)
+        return vector
 
 
 def rank_visual_matches(
