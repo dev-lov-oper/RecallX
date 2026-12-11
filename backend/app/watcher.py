@@ -17,6 +17,7 @@ from watchdog.observers import Observer
 from .indexing import index_directory, sync_file_change
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore
+from .recovery import check_and_repair_consistency, retry_operation
 from .scanner import EXCLUDED, IMAGE, SOURCE, TEXT, is_sensitive_filename
 from .visual_store import VisualImageStore
 
@@ -166,11 +167,32 @@ class DirectoryWatcherService:
             self._dispatcher_thread.start()
             self._worker_thread.start()
 
-        for row in self._catalog.directories():
+        dirs = self._catalog.directories()
+        if dirs and self._reconcile_on_start:
+            try:
+                check_and_repair_consistency(
+                    self._catalog,
+                    self._vectors,
+                    keywords=self._keywords,
+                    visual_store=self._visual_store,
+                    repair=True,
+                )
+            except Exception as exc:
+                self._record_error(f"Startup consistency check failed: {type(exc).__name__}: {exc}")
+
+        for row in dirs:
             root_path = Path(row["path"])
             if root_path.is_dir():
                 self.watch_directory(root_path)
                 if self._reconcile_on_start:
+                    if row["status"] == "indexing":
+                        self._catalog.record_recovery_event(
+                            "interrupted_index_recovery",
+                            "queued",
+                            directory_id=row["id"],
+                            path=str(root_path),
+                            details="Directory was left in 'indexing' state before restart",
+                        )
                     self.enqueue_reconcile(root_path)
             else:
                 self._record_error(f"Authorized directory unavailable on startup: {root_path}")
@@ -333,15 +355,27 @@ class DirectoryWatcherService:
                     nonlocal errors
                     errors = event.errors
 
-                index_directory(
-                    task.root,
-                    self._catalog,
-                    self._get_embedder(),
-                    self._vectors,
-                    keywords=self._keywords,
-                    clip_embedder=self._get_clip,
-                    visual_store=self._visual_store,
-                    on_progress=track,
+                try:
+                    embedder = self._get_embedder()
+                except Exception as exc:
+                    msg = f"Embedding model unavailable during recovery: {type(exc).__name__}: {exc}"
+                    self._record_error(msg)
+                    self._catalog.record_recovery_event(
+                        "model_load_error", "deferred", path=str(task.root), details=msg
+                    )
+                    return
+
+                retry_operation(
+                    lambda: index_directory(
+                        task.root,
+                        self._catalog,
+                        embedder,
+                        self._vectors,
+                        keywords=self._keywords,
+                        clip_embedder=self._get_clip,
+                        visual_store=self._visual_store,
+                        on_progress=track,
+                    )
                 )
                 with self._state_lock:
                     self._processed_events += 1
@@ -352,15 +386,27 @@ class DirectoryWatcherService:
 
             if task.path is None:
                 return
-            status, error = sync_file_change(
-                task.root,
-                task.path,
-                self._catalog,
-                self._get_embedder(),
-                self._vectors,
-                keywords=self._keywords,
-                clip_embedder=self._get_clip,
-                visual_store=self._visual_store,
+            try:
+                embedder = self._get_embedder()
+            except Exception as exc:
+                msg = f"Embedding model unavailable: {type(exc).__name__}: {exc}"
+                self._record_error(msg)
+                self._catalog.record_recovery_event(
+                    "model_load_error", "deferred", path=str(task.path), details=msg
+                )
+                return
+
+            status, error = retry_operation(
+                lambda: sync_file_change(
+                    task.root,
+                    task.path,
+                    self._catalog,
+                    embedder,
+                    self._vectors,
+                    keywords=self._keywords,
+                    clip_embedder=self._get_clip,
+                    visual_store=self._visual_store,
+                )
             )
             with self._state_lock:
                 if status != "ignored":

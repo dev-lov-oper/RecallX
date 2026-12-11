@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS visual_images (
     modified_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_visual_images_sha256 ON visual_images(sha256);
+CREATE TABLE IF NOT EXISTS recovery_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ns INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    directory_id INTEGER,
+    file_id TEXT,
+    path TEXT,
+    outcome TEXT NOT NULL,
+    details TEXT
+);
 """
 
 
@@ -241,6 +251,38 @@ class MetadataStore:
             return db.execute(query, (sha256_digest, exclude_file_id, exclude_file_id)).fetchone()
         with closing(self._connect()) as conn:
             return conn.execute(query, (sha256_digest, exclude_file_id, exclude_file_id)).fetchone()
+
+    def mark_directory_error(self, directory_id: int, error: str) -> None:
+        with self.write() as db:
+            db.execute("UPDATE directories SET status='error', error=? WHERE id=?", (error, directory_id))
+
+    def record_recovery_event(
+        self,
+        event_type: str,
+        outcome: str,
+        *,
+        directory_id: int | None = None,
+        file_id: str | None = None,
+        path: str | None = None,
+        details: str | None = None,
+    ) -> None:
+        import time
+
+        with self.write() as db:
+            db.execute(
+                """
+                INSERT INTO recovery_logs(created_ns, event_type, directory_id, file_id, path, outcome, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (time.time_ns(), event_type, directory_id, file_id, path, outcome, details),
+            )
+
+    def recovery_logs(self, limit: int = 50) -> list[sqlite3.Row]:
+        with closing(self._connect()) as db:
+            return db.execute(
+                "SELECT * FROM recovery_logs ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
 
     def get_file(self, file_id: str):
         """Look up a Chroma hit's current indexing state and selected root."""

@@ -20,6 +20,7 @@ from .history import DuplicateQueryNameError, SearchHistoryStore, SearchMode
 from .indexing import index_directory
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, normalize_project_name
+from .recovery import check_and_repair_consistency
 from .multimodal import (
     MultimodalSearchRequest,
     MultimodalSearchResponse,
@@ -341,6 +342,33 @@ class IndexJobStatusResponse(BaseModel):
     error: str | None = None
 
 
+class RecoveryLogResponse(BaseModel):
+    id: int
+    created_ns: int
+    event_type: str
+    directory_id: int | None = None
+    file_id: str | None = None
+    path: str | None = None
+    outcome: str
+    details: str | None = None
+
+
+class RecoveryStatusResponse(BaseModel):
+    consistent: bool
+    interrupted_directories: int
+    unavailable_directories: int
+    pending_files: int
+    orphaned_vector_ids: int
+    orphaned_visual_ids: int
+    orphaned_fts_ids: int
+    missing_vector_ids: int
+    missing_fts_ids: int
+    missing_visual_ids: int
+    repaired_actions: int
+    warnings: list[str]
+    recent_logs: list[RecoveryLogResponse]
+
+
 class FileMetadataResponse(BaseModel):
     file_id: str
     directory_id: int
@@ -586,6 +614,38 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
         if watcher is None:
             raise HTTPException(503, "RecallX directory watcher service is not initialized.")
         return WatcherStatusResponse(**watcher.status())
+
+    @app.get("/recovery/status")
+    def recovery_status() -> RecoveryStatusResponse:
+        _, catalog, vectors = resources()
+        _, visual = visual_resources()
+
+        def load():
+            report = check_and_repair_consistency(
+                catalog, vectors, keywords=keyword_store(), visual_store=visual, repair=False
+            )
+            logs = [RecoveryLogResponse(**dict(row)) for row in catalog.recovery_logs(limit=25)]
+            return RecoveryStatusResponse(
+                **{**asdict(report), "warnings": list(report.warnings), "recent_logs": logs}
+            )
+
+        return _run_backend(load)
+
+    @app.post("/recovery/repair")
+    def recovery_repair() -> RecoveryStatusResponse:
+        _, catalog, vectors = resources()
+        _, visual = visual_resources()
+
+        def repair():
+            report = check_and_repair_consistency(
+                catalog, vectors, keywords=keyword_store(), visual_store=visual, repair=True
+            )
+            logs = [RecoveryLogResponse(**dict(row)) for row in catalog.recovery_logs(limit=25)]
+            return RecoveryStatusResponse(
+                **{**asdict(report), "warnings": list(report.warnings), "recent_logs": logs}
+            )
+
+        return _run_backend(repair)
 
     @app.post("/projects/index/async", status_code=202)
     def index_project_async(request: IndexProjectRequest) -> IndexJobStatusResponse:

@@ -239,7 +239,12 @@ class TextChunkStore:
         for collection in (self._collection, self._ocr_collection):
             if collection.count() == 0:
                 continue
-            rows = collection.get(ids=[record_id], include=["documents", "metadatas", "embeddings"])
+            try:
+                rows = collection.get(ids=[record_id], include=["documents", "metadatas", "embeddings"])
+            except Exception as exc:
+                if "hnsw segment reader" in str(exc).casefold():
+                    continue
+                raise
             if rows["ids"]:
                 chunk = _restore_chunk(rows["documents"][0], rows["metadatas"][0])
                 return EmbeddedChunk(chunk, rows["embeddings"][0].tolist())

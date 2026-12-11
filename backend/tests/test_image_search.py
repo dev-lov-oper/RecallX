@@ -208,12 +208,12 @@ class ImageSemanticRetrievalTest(TestCase):
         # Stale/modified file mismatch is filtered safely by catalog lookup.
         with catalog.write() as db:
             db.execute("UPDATE files SET status='removed' WHERE id=?", (top["file_id"],))
-        with patch("backend.app.main.ClipEmbedder", return_value=stub_clip), TestClient(create_app(data_dir)) as client:
+        with patch("backend.app.main.ClipEmbedder", return_value=stub_clip), TestClient(create_app(data_dir, enable_watcher=False)) as client:
             after_remove = client.post("/search/images", json={"query": "bright red circle", "min_score": 0.9}).json()
             self.assertEqual(after_remove["results"], [])
 
         # Unavailable cached CLIP model reports 503 cleanly.
-        with patch("backend.app.main.ClipEmbedder", side_effect=OSError("missing cache")), TestClient(create_app(data_dir)) as client:
+        with patch("backend.app.main.ClipEmbedder", side_effect=OSError("missing cache")), TestClient(create_app(data_dir, enable_watcher=False)) as client:
             err = client.post("/search/images", json={"query": "red circle"})
             self.assertEqual(err.status_code, 503)
 
