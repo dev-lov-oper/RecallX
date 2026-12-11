@@ -1,7 +1,14 @@
 import os
 from unittest import TestCase, skipUnless
 
-from backend.evaluate import EVALUATION_QUERIES, _compute_metrics, format_report, run_evaluation
+from backend.evaluate import (
+    EVALUATION_QUERIES,
+    _compute_metrics,
+    compare_semantic_vs_hybrid,
+    format_comparison_report,
+    format_report,
+    run_evaluation,
+)
 
 
 class EvaluationSuiteTest(TestCase):
@@ -26,3 +33,19 @@ class EvaluationSuiteTest(TestCase):
         self.assertEqual(report.by_category["keyword"].mrr, 1.0)
         self.assertEqual(report.by_category["code"].mrr, 1.0)
         self.assertEqual(report.by_category["filtered"].mrr, 1.0)
+
+    @skipUnless(os.getenv("RECALLX_TEST_MODEL") == "1", "requires cached MiniLM weights")
+    def test_hybrid_outperforms_semantic_only_across_benchmark(self):
+        reports = compare_semantic_vs_hybrid(local_files_only=True)
+        rendered = format_comparison_report(reports)
+        print("\n" + rendered)
+        sem = reports["semantic_only"]
+        hyb_rrf = reports["hybrid_rrf"]
+        hyb_w = reports["hybrid_weighted"]
+
+        self.assertEqual(hyb_rrf.overall.recall_at_5, 1.0)
+        self.assertGreater(hyb_rrf.overall.mrr, sem.overall.mrr)
+        self.assertGreater(hyb_rrf.overall.ndcg_at_5, sem.overall.ndcg_at_5)
+        self.assertEqual(hyb_rrf.by_category["keyword"].mrr, 1.0)
+        self.assertGreater(hyb_rrf.by_category["keyword"].mrr, sem.by_category["keyword"].mrr)
+        self.assertGreaterEqual(hyb_w.overall.mrr, sem.overall.mrr)

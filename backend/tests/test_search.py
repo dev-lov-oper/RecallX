@@ -527,6 +527,7 @@ class SearchTest(TestCase):
                     ids = [(r["file_id"], r["chunk_number"]) for r in rrf["results"]]
                     self.assertEqual(len(ids), len(set(ids)))
                     self.assertEqual(Path(rrf["results"][0]["relative_path"]), Path("src/dual.py"))
+                    self.assertEqual(rrf["results"][0]["retrieval_sources"], ["semantic", "keyword"])
 
                     # Exact symbol query finds calculate_retry_backoff in both src/*.py files via FTS5.
                     symbol = client.get(

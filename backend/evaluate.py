@@ -340,5 +340,87 @@ def format_report(report: EvaluationReport) -> str:
     return "\n".join(lines)
 
 
+def compare_semantic_vs_hybrid(*, local_files_only: bool = True) -> dict[str, EvaluationReport]:
+    """Run all 40 benchmark queries through semantic-only, hybrid RRF, and hybrid weighted_score."""
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        data = base / "data"
+        catalog = MetadataStore(data / "catalog.sqlite3")
+        keywords = KeywordChunkStore(data / "catalog.sqlite3")
+        embedder = TextEmbedder(local_files_only=local_files_only)
+
+        with closing(TextChunkStore(data / "chroma")) as vectors:
+            for project_name, files in CORPUS.items():
+                root = base / "projects" / project_name
+                for rel_path, content in files.items():
+                    full_path = root / rel_path
+                    full_path.parent.mkdir(parents=True, exist_ok=True)
+                    full_path.write_text(content, encoding="utf-8")
+                index_directory(root, catalog, embedder, vectors, project=project_name, keywords=keywords)
+
+            strategies = {
+                "semantic_only": lambda req: search_files(req, lambda: embedder, catalog, vectors),
+                "hybrid_rrf": lambda req: hybrid_search_files(req, lambda: embedder, catalog, vectors, keywords),
+                "hybrid_weighted": lambda req: hybrid_search_files(
+                    req.model_copy(update={"fusion_strategy": "weighted_score"}),
+                    lambda: embedder, catalog, vectors, keywords,
+                ),
+            }
+            reports: dict[str, EvaluationReport] = {}
+            for name, runner in strategies.items():
+                results: list[QueryEvaluationResult] = []
+                for spec in EVALUATION_QUERIES:
+                    request = SearchRequest(
+                        query=spec.query,
+                        limit=5,
+                        project=spec.project,
+                        directory=spec.directory,
+                        extension=spec.extension,
+                        category=spec.file_category,
+                    )
+                    response = runner(request)
+                    retrieved = tuple(
+                        f"{hit.project}/{Path(hit.relative_path).as_posix()}"
+                        for hit in response.results
+                    )
+                    p5, r5, rr, ndcg5 = _compute_metrics(retrieved, spec.expected, k=5)
+                    results.append(QueryEvaluationResult(
+                        spec=spec,
+                        retrieved=retrieved,
+                        precision_at_5=p5,
+                        recall_at_5=r5,
+                        reciprocal_rank=rr,
+                        ndcg_at_5=ndcg5,
+                    ))
+                grouped: dict[str, list[QueryEvaluationResult]] = {}
+                for item in results:
+                    grouped.setdefault(item.spec.category, []).append(item)
+                by_category = {cat: _summarize(cat, items) for cat, items in grouped.items()}
+                reports[name] = EvaluationReport(
+                    results=tuple(results),
+                    overall=_summarize("overall", results),
+                    by_category=by_category,
+                )
+            return reports
+
+
+def format_comparison_report(reports: dict[str, EvaluationReport]) -> str:
+    lines = [
+        "Semantic-Only vs Hybrid Search Comparison (40 queries)",
+        f"{'Mode':<18} {'Category':<10} {'P@5':>8} {'R@5':>8} {'MRR':>8} {'NDCG@5':>8}",
+        "-" * 65,
+    ]
+    for mode_name, report in reports.items():
+        for summary in [*report.by_category.values(), report.overall]:
+            lines.append(
+                f"{mode_name:<18} {summary.category:<10} "
+                f"{summary.precision_at_5:>8.3f} {summary.recall_at_5:>8.3f} "
+                f"{summary.mrr:>8.3f} {summary.ndcg_at_5:>8.3f}"
+            )
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     print(format_report(run_evaluation(local_files_only=True)))
+    print()
+    print(format_comparison_report(compare_semantic_vs_hybrid(local_files_only=True)))

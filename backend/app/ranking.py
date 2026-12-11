@@ -147,9 +147,12 @@ def rank_chunks(items: Sequence, config: RankingConfig, *, group_files: bool = F
     return [chunk for group in group_by_file(items, config) for chunk in group.chunks]
 
 
-def _with_score(item, score: float):
+def _with_score(item, score: float, sources: list[str] | None = None):
     if hasattr(item, "model_copy"):
-        return item.model_copy(update={"score": score})
+        update: dict = {"score": score}
+        if sources is not None and hasattr(item, "retrieval_sources"):
+            update["retrieval_sources"] = sources
+        return item.model_copy(update=update)
     return replace(item, score=score)
 
 
@@ -194,7 +197,12 @@ def fuse_results(semantic_items: Sequence, keyword_items: Sequence, config: Hybr
             kw_score = max(0.0, kw_entry[1].score) if kw_entry is not None else 0.0
             score = (config.semantic_weight * sem_score + config.keyword_weight * kw_score) / total_weight
         representative = sem_entry[1] if sem_entry is not None else kw_entry[1]
-        fused.append(_with_score(representative, score))
+        sources = [
+            name
+            for name, entry in (("semantic", sem_entry), ("keyword", kw_entry))
+            if entry is not None
+        ]
+        fused.append(_with_score(representative, score, sources))
 
     fused.sort(key=lambda item: (-item.score, item.file_id, item.chunk_number))
     return fused

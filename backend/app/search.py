@@ -360,6 +360,7 @@ class SearchResult(BaseModel):
     snippet_start_char: int
     snippet_end_char: int
     score: float
+    retrieval_sources: list[str] | None = None
 
 
 class SearchResponse(BaseModel):
@@ -389,6 +390,7 @@ class FileChunkMatch(BaseModel):
     snippet_start_char: int
     snippet_end_char: int
     score: float
+    retrieval_sources: list[str] | None = None
 
 
 class FileSearchResult(BaseModel):
@@ -497,6 +499,7 @@ def _build_search_result(
     pdf_metadata: dict | None,
     docx_block: DocxBlock | None,
     docx_metadata: dict | None,
+    retrieval_sources: list[str] | None = None,
     ocr_confidence: float | None = None,
     ocr_metadata: dict | None = None,
 ) -> SearchResult:
@@ -522,6 +525,7 @@ def _build_search_result(
         snippet_start_char=contextual.start_char,
         snippet_end_char=contextual.end_char,
         score=score,
+        retrieval_sources=retrieval_sources,
     )
 
 
@@ -545,6 +549,7 @@ def _hit_to_result(hit, row, query: str, snippet_config: SnippetConfig) -> Searc
         end_char=chunk.end_char,
         text=chunk.text,
         score=1.0 - hit.distance,
+        retrieval_sources=["semantic"],
         query=query,
         snippet_config=snippet_config,
     )
@@ -569,6 +574,7 @@ def _keyword_hit_to_result(hit: KeywordHit, query: str, snippet_config: SnippetC
         end_char=hit.end_char,
         text=hit.text,
         score=hit.score,
+        retrieval_sources=["keyword"],
         query=query,
         snippet_config=snippet_config,
     )
@@ -697,6 +703,7 @@ def _to_file_result(group) -> FileSearchResult:
                 snippet_start_char=chunk.snippet_start_char,
                 snippet_end_char=chunk.snippet_end_char,
                 score=chunk.score,
+                retrieval_sources=chunk.retrieval_sources,
             )
             for chunk in group.chunks
         ],
