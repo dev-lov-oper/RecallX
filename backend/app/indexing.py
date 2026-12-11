@@ -14,7 +14,7 @@ from .extractors import extract_bytes
 from .filesystem import read_regular_file
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, SupersededRun
-from .scanner import scan_directory, scan_file
+from .scanner import IMAGE, scan_directory, scan_file
 from .vector_store import EmbeddedChunk
 from .visual_store import VisualImageRecord, VisualImageStore
 
@@ -100,6 +100,50 @@ def _reuse_or_embed(chunks, digest: str | None, file, embedder, vectors, cached=
     return embedder.embed_chunks(chunks)
 
 
+def _extractor_family(extension: str) -> str:
+    ext = extension.casefold()
+    if ext == ".pdf":
+        return "pdf"
+    if ext == ".docx":
+        return "docx"
+    if ext in IMAGE:
+        return "image"
+    return "text"
+
+
+def _copy_extraction_metadata(db, donor_file_id: str, target_file_id: str) -> None:
+    db.execute(
+        "INSERT INTO docx_documents(file_id,metadata_json) "
+        "SELECT ?, metadata_json FROM docx_documents WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+    db.execute(
+        "INSERT INTO docx_blocks(file_id,start_char,end_char,block_json) "
+        "SELECT ?, start_char, end_char, block_json FROM docx_blocks WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+    db.execute(
+        "INSERT INTO pdf_documents(file_id,metadata_json) "
+        "SELECT ?, metadata_json FROM pdf_documents WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+    db.execute(
+        "INSERT INTO pdf_pages(file_id,start_char,end_char,page_number,ocr_used,ocr_confidence) "
+        "SELECT ?, start_char, end_char, page_number, ocr_used, ocr_confidence FROM pdf_pages WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+    db.execute(
+        "INSERT INTO ocr_documents(file_id,metadata_json) "
+        "SELECT ?, metadata_json FROM ocr_documents WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+    db.execute(
+        "INSERT INTO ocr_lines(file_id,start_char,end_char,confidence) "
+        "SELECT ?, start_char, end_char, confidence FROM ocr_lines WHERE file_id=?",
+        (target_file_id, donor_file_id),
+    )
+
+
 def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None,
              keywords=None, *, digest=None, project_name=None,
              clip_embedder=None, visual_store=None):
@@ -108,12 +152,64 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
     with catalog.write(run) as db:
         error = None
         status = "removed"
+        duplicate_of = None
         try:
             db.execute("DELETE FROM docx_documents WHERE file_id=?", (file_id,))
             db.execute("DELETE FROM pdf_documents WHERE file_id=?", (file_id,))
             db.execute("DELETE FROM ocr_documents WHERE file_id=?", (file_id,))
             db.execute("DELETE FROM visual_images WHERE file_id=?", (file_id,))
-            if file is not None:
+
+            content_digest = (digest or sha256(data).hexdigest()) if file is not None and data is not None else None
+            cached_vectors = (
+                vectors.get_by_sha256(content_digest, kind=file.kind)
+                if file is not None and content_digest and hasattr(vectors, "get_by_sha256")
+                else None
+            )
+
+            donor = None
+            if file is not None and content_digest:
+                candidate_donor = catalog.find_duplicate_donor(
+                    content_digest, exclude_file_id=file_id, db=db
+                )
+                if candidate_donor is not None and (
+                    _extractor_family(Path(candidate_donor["relative_path"]).suffix)
+                    == _extractor_family(file.extension)
+                ):
+                    donor = candidate_donor
+
+            reused_from_donor = False
+            rebound_embedded = None
+            extraction = None
+
+            if file is not None and donor is not None:
+                if donor["status"] in ("empty", "binary"):
+                    status = donor["status"]
+                    duplicate_of = donor["duplicate_of"] or donor["id"]
+                    reused_from_donor = True
+                elif donor["status"] == "indexed" and isinstance(cached_vectors, list):
+                    if len(cached_vectors) > 0:
+                        rebound_embedded = [
+                            EmbeddedChunk(
+                                replace(item.chunk, file_id=file_id, file=file),
+                                item.vector,
+                            )
+                            for item in cached_vectors
+                        ]
+                        _copy_extraction_metadata(db, donor["id"], file_id)
+                        status = "indexed"
+                        duplicate_of = donor["duplicate_of"] or donor["id"]
+                        reused_from_donor = True
+                    elif (
+                        file.kind == "image"
+                        and visual_store is not None
+                        and visual_store.get_by_sha256(content_digest) is not None
+                        and db.execute("SELECT 1 FROM ocr_documents WHERE file_id=?", (donor["id"],)).fetchone() is None
+                    ):
+                        status = "empty"
+                        duplicate_of = donor["duplicate_of"] or donor["id"]
+                        reused_from_donor = True
+
+            if file is not None and not reused_from_donor:
                 extraction = extract_bytes(file, data)
                 if extraction.status not in ("ok", "partial", "empty", "binary"):
                     raise ValueError(f"Extraction returned {extraction.status}")
@@ -135,23 +231,26 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                                (file_id, json.dumps(extraction.ocr_metadata)))
                     db.executemany("INSERT INTO ocr_lines(file_id,start_char,end_char,confidence) VALUES (?,?,?,?)",
                                    ((file_id, line.start, line.end, line.confidence) for line in extraction.ocr_lines))
-            content_digest = (digest or sha256(data).hexdigest()) if file is not None and data is not None else None
-            cached_vectors = (
-                vectors.get_by_sha256(content_digest, kind=file.kind)
-                if status == "indexed" and content_digest and hasattr(vectors, "get_by_sha256")
-                else None
-            )
+
             vectors.delete_file(file_id)
             if visual_store is not None:
                 visual_store.delete_file(file_id)
             if keywords is not None:
                 keywords.delete_file(file_id, db=db)
+
             if status == "indexed":
-                chunks = list(chunk_text(file, extraction, file_id=file_id))
+                if rebound_embedded is not None:
+                    chunks = [item.chunk for item in rebound_embedded]
+                    embedded = rebound_embedded
+                else:
+                    chunks = list(chunk_text(file, extraction, file_id=file_id))
+                    embedded = _reuse_or_embed(
+                        chunks, content_digest, file, embedder, vectors, cached=cached_vectors
+                    )
                 if keywords is not None:
                     keywords.replace_file(file_id, file, chunks, db=db)
-                embedded = _reuse_or_embed(chunks, content_digest, file, embedder, vectors, cached=cached_vectors)
                 _upsert_vectors(vectors, embedded, sha256_digest=content_digest)
+
             if (
                 file is not None
                 and file.kind == "image"
@@ -165,7 +264,7 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                     file_id,
                     file,
                     data,
-                    digest or sha256(data).hexdigest(),
+                    content_digest,
                     clip_embedder,
                     visual_store,
                 )
@@ -177,8 +276,11 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
             if visual_store is not None:
                 visual_store.delete_file(file_id)
             db.execute("DELETE FROM visual_images WHERE file_id=?", (file_id,))
-            status, error = "error", f"{type(exc).__name__}: {exc}"
-        db.execute("UPDATE files SET status=?,error=? WHERE id=?", (status, error, file_id))
+            status, error, duplicate_of = "error", f"{type(exc).__name__}: {exc}", None
+        db.execute(
+            "UPDATE files SET status=?,error=?,duplicate_of=? WHERE id=?",
+            (status, error, duplicate_of, file_id),
+        )
     return status, error
 
 

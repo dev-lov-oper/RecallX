@@ -29,8 +29,10 @@ CREATE TABLE IF NOT EXISTS files (
     generation INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','indexed','empty','binary','error','removed')),
     error TEXT,
+    duplicate_of TEXT,
     UNIQUE(directory_id, path_key)
 );
+CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
 CREATE TABLE IF NOT EXISTS docx_documents (
     file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
     metadata_json TEXT NOT NULL
@@ -139,6 +141,10 @@ class MetadataStore:
                 db.execute("ALTER TABLE pdf_pages ADD COLUMN ocr_used INTEGER NOT NULL DEFAULT 0")
             if "ocr_confidence" not in page_columns:
                 db.execute("ALTER TABLE pdf_pages ADD COLUMN ocr_confidence REAL")
+            file_columns = {row["name"] for row in db.execute("PRAGMA table_info(files)")}
+            if "duplicate_of" not in file_columns:
+                db.execute("ALTER TABLE files ADD COLUMN duplicate_of TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=30)
@@ -204,6 +210,28 @@ class MetadataStore:
                 "SELECT * FROM files WHERE directory_id=? AND path_key=?",
                 (directory_id, os.path.normcase(str(relative_path))),
             ).fetchone()
+
+    def find_duplicate_donor(
+        self,
+        sha256_digest: str,
+        *,
+        exclude_file_id: str | None = None,
+        db: sqlite3.Connection | None = None,
+    ):
+        """Return an already-processed file row matching sha256_digest, preferring canonical originals."""
+        if not sha256_digest:
+            return None
+        query = """
+            SELECT * FROM files
+            WHERE sha256=? AND status IN ('indexed', 'empty', 'binary')
+              AND (? IS NULL OR id != ?)
+            ORDER BY CASE WHEN duplicate_of IS NULL THEN 0 ELSE 1 END, id
+            LIMIT 1
+        """
+        if db is not None:
+            return db.execute(query, (sha256_digest, exclude_file_id, exclude_file_id)).fetchone()
+        with closing(self._connect()) as conn:
+            return conn.execute(query, (sha256_digest, exclude_file_id, exclude_file_id)).fetchone()
 
     def get_file(self, file_id: str):
         """Look up a Chroma hit's current indexing state and selected root."""
