@@ -307,8 +307,7 @@ class IndexingTest(TestCase):
 
         vectors = TextChunkStore(self.database.parent / "chroma_all")
         self.addCleanup(vectors.close)
-        visual_store = VisualImageStore(self.database.parent / "chroma_all")
-        self.addCleanup(visual_store.close)
+        visual_store = VisualImageStore(client=vectors._client)
         keywords = KeywordChunkStore(self.database)
 
         with patch("backend.app.indexing.extract_bytes", side_effect=fake_extract):

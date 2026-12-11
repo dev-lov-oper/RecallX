@@ -1,14 +1,18 @@
-"""Modular similarity filtering, deduplication, and file-level ranking for RecallX."""
+"""Modular similarity filtering, deduplication, diversity, metadata boosting, and file-level ranking."""
 
+import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
+from pathlib import PurePath
 from typing import Literal
 
 RankingStrategy = Literal["max", "boosted_max", "average"]
 RANKING_STRATEGIES: tuple[RankingStrategy, ...] = ("max", "boosted_max", "average")
 FusionStrategy = Literal["rrf", "weighted_score"]
 FUSION_STRATEGIES: tuple[FusionStrategy, ...] = ("rrf", "weighted_score")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -22,6 +26,10 @@ class RankingConfig:
     secondary_weight: float = 0.15
     secondary_decay: float = 0.5
     max_secondary_chunks: int = 3
+    metadata_weight: float = 0.0
+    recency_weight: float = 0.0
+    diversity_penalty: float = 0.0
+    suppress_duplicates: bool = False
 
     def __post_init__(self) -> None:
         if self.strategy not in RANKING_STRATEGIES:
@@ -40,6 +48,15 @@ class RankingConfig:
             raise ValueError("secondary_decay must be between 0.0 and 1.0")
         if type(self.max_secondary_chunks) is not int or self.max_secondary_chunks < 0:
             raise ValueError("max_secondary_chunks must be a non-negative integer")
+        for name, value in (
+            ("metadata_weight", self.metadata_weight),
+            ("recency_weight", self.recency_weight),
+            ("diversity_penalty", self.diversity_penalty),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be between 0.0 and 1.0")
+        if type(self.suppress_duplicates) is not bool:
+            raise ValueError("suppress_duplicates must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -92,11 +109,18 @@ def score_file(chunk_scores: Sequence[float], config: RankingConfig) -> float:
     return top + headroom * min(1.0, support)
 
 
+def _item_sort_key(item) -> tuple:
+    rel_path = getattr(item, "relative_path", "") or ""
+    parts_count = len(PurePath(rel_path).parts) if rel_path else 0
+    return (-item.score, parts_count, len(rel_path), rel_path, item.file_id, item.chunk_number)
+
+
 def deduplicate_results(items: Sequence, config: RankingConfig) -> list:
     """Filter weak hits, remove duplicate chunk/snippet entries, and sort by descending similarity."""
-    ordered = sorted(items, key=lambda item: (-item.score, item.file_id, item.chunk_number))
+    ordered = sorted(items, key=_item_sort_key)
     seen_chunks: set[tuple[str, int]] = set()
     seen_snippets: dict[str, set[str]] = {}
+    seen_global_snippets: set[str] = set()
     per_file_counts: dict[str, int] = {}
     filtered: list = []
 
@@ -106,19 +130,27 @@ def deduplicate_results(items: Sequence, config: RankingConfig) -> list:
         chunk_key = (item.file_id, item.chunk_number)
         if chunk_key in seen_chunks:
             continue
+        normalized_snippet = " ".join(item.snippet.split()) if (config.deduplicate_chunks or config.suppress_duplicates) else ""
+        if config.suppress_duplicates and normalized_snippet in seen_global_snippets:
+            continue
         if config.deduplicate_chunks:
-            normalized_snippet = " ".join(item.snippet.split())
             file_snippets = seen_snippets.setdefault(item.file_id, set())
             if normalized_snippet in file_snippets:
                 continue
             file_snippets.add(normalized_snippet)
+        if config.suppress_duplicates:
+            seen_global_snippets.add(normalized_snippet)
         seen_chunks.add(chunk_key)
-        if config.max_chunks_per_file is not None:
-            count = per_file_counts.get(item.file_id, 0)
-            if count >= config.max_chunks_per_file:
-                continue
-            per_file_counts[item.file_id] = count + 1
+        file_count = per_file_counts.get(item.file_id, 0)
+        if config.max_chunks_per_file is not None and file_count >= config.max_chunks_per_file:
+            continue
+        per_file_counts[item.file_id] = file_count + 1
+        if config.diversity_penalty > 0.0 and file_count > 0:
+            penalized = item.score * ((1.0 - config.diversity_penalty) ** file_count)
+            item = _with_score(item, penalized)
         filtered.append(item)
+    if config.diversity_penalty > 0.0:
+        filtered.sort(key=_item_sort_key)
     return filtered
 
 
@@ -206,3 +238,67 @@ def fuse_results(semantic_items: Sequence, keyword_items: Sequence, config: Hybr
 
     fused.sort(key=lambda item: (-item.score, item.file_id, item.chunk_number))
     return fused
+
+
+def compute_metadata_boost(
+    item,
+    query: str,
+    *,
+    recency_weight: float = 0.0,
+    now_ns: int | None = None,
+) -> float:
+    """Return a [0.0, 1.0] metadata relevance score from filename/path overlap and optional recency."""
+    query_tokens = set(_TOKEN_RE.findall(query.casefold()))
+    if not query_tokens:
+        return 0.0
+    rel_path = getattr(item, "relative_path", "") or ""
+    file_name = PurePath(rel_path).name.casefold()
+    stem = PurePath(rel_path).stem.casefold()
+    path_tokens = set(_TOKEN_RE.findall(rel_path.casefold()))
+    name_tokens = set(_TOKEN_RE.findall(file_name))
+
+    if query.strip().casefold() in (file_name, stem):
+        path_score = 1.0
+    else:
+        name_overlap = len(query_tokens & name_tokens) / len(query_tokens)
+        path_overlap = len(query_tokens & path_tokens) / len(query_tokens)
+        path_score = min(1.0, 0.75 * name_overlap + 0.25 * path_overlap)
+
+    if recency_weight <= 0.0:
+        return path_score
+
+    modified_ns = getattr(item, "modified_ns", None)
+    if modified_ns is None:
+        return path_score
+    reference_ns = time.time_ns() if now_ns is None else now_ns
+    age_days = max(0.0, (reference_ns - modified_ns) / 86_400_000_000_000)
+    recency_score = 1.0 / (1.0 + age_days / 30.0)
+    return min(1.0, (1.0 - recency_weight) * path_score + recency_weight * recency_score)
+
+
+def apply_ranking_signals(
+    items: Sequence,
+    query: str,
+    config: RankingConfig,
+    *,
+    now_ns: int | None = None,
+) -> list:
+    """Apply metadata relevance weighting before deduplication, diversity, and thresholding."""
+    if not items:
+        return []
+    if config.metadata_weight <= 0.0 and config.recency_weight <= 0.0:
+        return list(items)
+
+    boosted: list = []
+    for item in items:
+        meta_score = compute_metadata_boost(
+            item,
+            query,
+            recency_weight=config.recency_weight,
+            now_ns=now_ns,
+        )
+        base = max(0.0, item.score)
+        headroom = max(0.0, 1.0 - base)
+        combined = base + headroom * config.metadata_weight * meta_score
+        boosted.append(_with_score(item, min(1.0, combined)))
+    return boosted

@@ -20,6 +20,7 @@ from .ranking import (
     HybridConfig,
     RankingConfig,
     RankingStrategy,
+    apply_ranking_signals,
     fuse_results,
     group_by_file,
     rank_chunks,
@@ -292,8 +293,16 @@ class SearchRequest(_FilterFieldsMixin):
     rrf_k: int = Field(default=60, ge=1, le=1000, strict=True)
     semantic_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
     keyword_weight: float = Field(default=1.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    metadata_weight: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    recency_weight: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    diversity_penalty: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    suppress_duplicates: bool = Field(default=False, strict=True)
 
-    @field_validator("min_score", "semantic_weight", "keyword_weight", mode="before")
+    @field_validator(
+        "min_score", "semantic_weight", "keyword_weight",
+        "metadata_weight", "recency_weight", "diversity_penalty",
+        mode="before",
+    )
     @classmethod
     def _check_non_bool_float(cls, value):
         return _validate_non_bool_float(value)
@@ -470,6 +479,10 @@ def _resolve_ranking_config(request: SearchRequest, *, for_files: bool,
         strategy=strategy,
         min_score=request.min_score,
         max_chunks_per_file=request.max_chunks_per_file,
+        metadata_weight=request.metadata_weight,
+        recency_weight=request.recency_weight,
+        diversity_penalty=request.diversity_penalty,
+        suppress_duplicates=request.suppress_duplicates,
     )
 
 
@@ -610,10 +623,12 @@ def _below_min_score(hits: list, min_score: float | None) -> bool:
     return sorted_by_distance and (1.0 - hits[-1].distance) < min_score
 
 
-def _rank_batch(raw_results: list, config: RankingConfig, *, for_files: bool, group_files: bool) -> list:
+def _rank_batch(raw_results: list, config: RankingConfig, *, for_files: bool, group_files: bool,
+                query: str = "") -> list:
+    scored = apply_ranking_signals(raw_results, query, config) if query else raw_results
     if for_files:
-        return group_by_file(raw_results, config)
-    return rank_chunks(raw_results, config, group_files=group_files)
+        return group_by_file(scored, config)
+    return rank_chunks(scored, config, group_files=group_files)
 
 
 def _should_stop_batch(ranked: list, *, needed: int, need_file_pool: bool,
@@ -660,7 +675,9 @@ def _collect_ranked_results(request: SearchRequest, get_encoder: Callable[[], Te
             except UnsafeFilePathError:
                 continue
         group_files = False if needed_override is not None else request.group_by_file
-        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
+        ranked = _rank_batch(
+            raw_results, config, for_files=for_files, group_files=group_files, query=request.query
+        )
         if _should_stop_batch(
             ranked, needed=needed, need_file_pool=need_file_pool, config=config,
             fetch_limit=candidates, count=count, hits_count=len(hits),
@@ -766,7 +783,9 @@ def _collect_keyword_results(request: SearchRequest, catalog: MetadataStore,
             except UnsafeFilePathError:
                 continue
         group_files = False if needed_override is not None else request.group_by_file
-        ranked = _rank_batch(raw_results, config, for_files=for_files, group_files=group_files)
+        ranked = _rank_batch(
+            raw_results, config, for_files=for_files, group_files=group_files, query=request.query
+        )
         below_min = bool(hits and config.min_score is not None and hits[-1].score < config.min_score)
         if _should_stop_batch(
             ranked, needed=needed, need_file_pool=need_file_pool, config=config,
@@ -856,7 +875,7 @@ def _collect_hybrid_results(
         else []
     )
     fused = fuse_results(semantic_items, keyword_items, hybrid_config)
-    return _rank_batch(fused, config, for_files=for_files, group_files=request.group_by_file)
+    return _rank_batch(fused, config, for_files=for_files, group_files=request.group_by_file, query=request.query)
 
 
 def hybrid_search(

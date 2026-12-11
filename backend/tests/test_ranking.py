@@ -4,6 +4,8 @@ from unittest import TestCase
 from backend.app.ranking import (
     HybridConfig,
     RankingConfig,
+    apply_ranking_signals,
+    compute_metadata_boost,
     deduplicate_results,
     fuse_results,
     group_by_file,
@@ -18,6 +20,8 @@ class _Item:
     chunk_number: int
     snippet: str
     score: float
+    relative_path: str = ""
+    modified_ns: int | None = None
 
 
 class RankingTest(TestCase):
@@ -109,3 +113,46 @@ class RankingTest(TestCase):
         )
         self.assertEqual(weighted[0].file_id, "overlap")
         self.assertAlmostEqual(weighted[0].score, 0.25 * 0.85 + 0.75 * 0.80)
+
+    def test_metadata_boost_diversity_penalty_and_duplicate_suppression(self):
+        for kwargs in (
+            {"metadata_weight": -0.1},
+            {"metadata_weight": 1.2},
+            {"recency_weight": True},
+            {"diversity_penalty": 1.5},
+            {"suppress_duplicates": "yes"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                RankingConfig(**kwargs)
+
+        now_ns = 1_700_000_000_000_000_000
+        old_ns = now_ns - 365 * 86_400_000_000_000
+        items = [
+            _Item("noisy", 1, "stripe webhook release notes", 0.75, "docs/changelog.md", old_ns),
+            _Item("target", 1, "handle stripe event", 0.72, "src/stripe_webhook.py", now_ns),
+        ]
+        boosted = apply_ranking_signals(
+            items,
+            "stripe webhook",
+            RankingConfig(metadata_weight=0.35, recency_weight=0.2),
+            now_ns=now_ns,
+        )
+        ranked = rank_chunks(boosted, RankingConfig(metadata_weight=0.35))
+        self.assertEqual([r.file_id for r in ranked], ["target", "noisy"])
+        self.assertGreater(compute_metadata_boost(items[1], "stripe webhook"), 0.8)
+
+        # Cross-file duplicate suppression & diversity penalty
+        dup_and_multi = [
+            _Item("orig", 1, "shared architecture overview", 0.90, "architecture.md"),
+            _Item("copy1", 1, "shared architecture   overview", 0.89, "backups/copy1.md"),
+            _Item("orig", 2, "second chunk from orig", 0.85, "architecture.md"),
+            _Item("other", 1, "service boundaries guide", 0.78, "boundaries.md"),
+        ]
+        diverse = deduplicate_results(
+            dup_and_multi,
+            RankingConfig(suppress_duplicates=True, diversity_penalty=0.3, min_score=0.5),
+        )
+        self.assertEqual(
+            [(r.file_id, r.chunk_number) for r in diverse],
+            [("orig", 1), ("other", 1), ("orig", 2)],
+        )

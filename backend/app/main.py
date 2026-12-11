@@ -83,6 +83,10 @@ def _query_search_request(
     rrf_k: int = Query(default=60),
     semantic_weight: float = Query(default=1.0),
     keyword_weight: float = Query(default=1.0),
+    metadata_weight: float = Query(default=0.0),
+    recency_weight: float = Query(default=0.0),
+    diversity_penalty: float = Query(default=0.0),
+    suppress_duplicates: bool = Query(default=False),
 ) -> SearchRequest:
     parsed_projects = (
         None if project is None else _collapse_query_param([_parse_query_int_or_str(p) for p in project])
@@ -110,6 +114,10 @@ def _query_search_request(
             rrf_k=rrf_k,
             semantic_weight=semantic_weight,
             keyword_weight=keyword_weight,
+            metadata_weight=metadata_weight,
+            recency_weight=recency_weight,
+            diversity_penalty=diversity_penalty,
+            suppress_duplicates=suppress_duplicates,
         )
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc

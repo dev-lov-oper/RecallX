@@ -3,9 +3,12 @@ from unittest import TestCase, skipUnless
 
 from backend.evaluate import (
     EVALUATION_QUERIES,
+    RANKING_QUERIES,
     _compute_metrics,
+    compare_ranking_before_after,
     compare_semantic_vs_hybrid,
     format_comparison_report,
+    format_ranking_comparison,
     format_report,
     run_evaluation,
 )
@@ -49,3 +52,21 @@ class EvaluationSuiteTest(TestCase):
         self.assertEqual(hyb_rrf.by_category["keyword"].mrr, 1.0)
         self.assertGreater(hyb_rrf.by_category["keyword"].mrr, sem.by_category["keyword"].mrr)
         self.assertGreaterEqual(hyb_w.overall.mrr, sem.overall.mrr)
+
+    def test_ranking_dataset_covers_diversity_metadata_and_thresholds(self):
+        self.assertGreaterEqual(len(RANKING_QUERIES), 8)
+        self.assertEqual({q.category for q in RANKING_QUERIES}, {"diversity", "metadata", "threshold"})
+
+    @skipUnless(os.getenv("RECALLX_TEST_MODEL") == "1", "requires cached MiniLM weights")
+    def test_ranking_improvements_outperform_baseline_on_manual_dataset(self):
+        reports = compare_ranking_before_after(local_files_only=True)
+        print("\n" + format_ranking_comparison(reports))
+        before = reports["before_baseline"]
+        after = reports["after_improved"]
+
+        self.assertGreater(after.overall.precision_at_5, before.overall.precision_at_5)
+        self.assertGreaterEqual(after.overall.recall_at_5, before.overall.recall_at_5)
+        self.assertGreater(after.overall.mrr, before.overall.mrr)
+        self.assertGreater(after.overall.ndcg_at_5, before.overall.ndcg_at_5)
+        self.assertGreater(after.by_category["metadata"].mrr, before.by_category["metadata"].mrr)
+        self.assertGreater(after.by_category["diversity"].precision_at_5, before.by_category["diversity"].precision_at_5)

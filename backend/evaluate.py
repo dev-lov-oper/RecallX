@@ -10,7 +10,13 @@ from .app.embeddings import TextEmbedder
 from .app.indexing import index_directory
 from .app.keyword_store import KeywordChunkStore
 from .app.metadata import MetadataStore
-from .app.search import SearchRequest, hybrid_search_files, keyword_search_files, search_files
+from .app.search import (
+    SearchRequest,
+    hybrid_search,
+    hybrid_search_files,
+    keyword_search_files,
+    search_files,
+)
 from .app.vector_store import TextChunkStore
 
 
@@ -420,7 +426,237 @@ def format_comparison_report(reports: dict[str, EvaluationReport]) -> str:
     return "\n".join(lines)
 
 
+RANKING_CORPUS: dict[str, dict[str, str]] = {
+    "CoreDocs": {
+        "architecture_overview.md": (
+            "# Event-Driven Microservice Architecture\n\n"
+            "RecallX uses an event-driven microservice architecture with asynchronous message queues "
+            "and decoupled indexing workers for scalable retrieval."
+        ),
+        "backups/architecture_copy1.md": (
+            "# Event-Driven Microservice Architecture\n\n"
+            "RecallX uses an event-driven microservice architecture with asynchronous message queues "
+            "and decoupled indexing workers for scalable retrieval."
+        ),
+        "backups/architecture_copy2.md": (
+            "# Event-Driven Microservice Architecture\n\n"
+            "RecallX uses an event-driven microservice architecture with asynchronous message queues "
+            "and decoupled indexing workers for scalable retrieval."
+        ),
+        "archive/architecture_old.md": (
+            "# Event-Driven Microservice Architecture\n\n"
+            "RecallX uses an event-driven microservice architecture with asynchronous message queues "
+            "and decoupled indexing workers for scalable retrieval."
+        ),
+        "service_boundaries.md": (
+            "# Service Boundaries\n\n"
+            "Each microservice owns its domain storage, API contracts, and health checks."
+        ),
+        "meeting_notes.md": (
+            "Weekly sync: we discussed database migration timing for Q3.\n"
+            + ("filler line about sprint velocity and standup notes.\n" * 35)
+            + "Action item: review database migration checklist before Friday.\n"
+            + ("more unrelated retrospective discussion about deployment windows.\n" * 35)
+            + "Follow-up: confirm database migration rollback owner.\n"
+        ),
+        "schema_migration.sql": (
+            "-- Idempotent schema change script\n"
+            "ALTER TABLE files ADD COLUMN duplicate_of TEXT;\n"
+            "CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);\n"
+        ),
+    },
+    "AppRepo": {
+        "docs/changelog.md": (
+            "# Release Notes\n\n"
+            "- Updated stripe webhook verification and stripe webhook retry logging.\n"
+            "- Improved oauth refresh error messages and oauth refresh diagnostics.\n"
+            "- Documented rate limiter defaults and retry policy guidelines.\n"
+        ),
+        "src/stripe_webhook.py": (
+            "def handle_event(payload: bytes, signature: str) -> bool:\n"
+            "    return bool(payload and signature)\n"
+        ),
+        "src/oauth_refresh.py": (
+            "def rotate_credentials(token: str) -> str:\n"
+            "    return f'rotated:{token}'\n"
+        ),
+        "src/rate_limiter.py": (
+            "def allow_request(bucket_tokens: int, cost: int = 1) -> bool:\n"
+            "    return bucket_tokens >= cost\n"
+        ),
+        "src/retry_policy.py": (
+            "def next_backoff_seconds(attempt: int, base: float = 0.5) -> float:\n"
+            "    return base * (2 ** attempt)\n"
+        ),
+        "docs/api_faq.md": (
+            "# API FAQ\n\n"
+            "Q: How does the rate limiter work? A: Requests are throttled per API key.\n"
+            "Q: What is the retry policy? A: Clients use exponential backoff.\n"
+        ),
+    },
+}
+
+RANKING_QUERIES: tuple[EvaluationQuery, ...] = (
+    # Diversity & duplicate suppression queries
+    EvaluationQuery(
+        "diversity",
+        "hybrid",
+        "microservice architecture",
+        ("CoreDocs/architecture_overview.md", "CoreDocs/service_boundaries.md"),
+        project="CoreDocs",
+    ),
+    EvaluationQuery(
+        "diversity",
+        "hybrid",
+        "database migration",
+        ("CoreDocs/schema_migration.sql",),
+        project="CoreDocs",
+    ),
+    # Metadata / filename relevance queries
+    EvaluationQuery(
+        "metadata",
+        "hybrid",
+        "stripe webhook",
+        ("AppRepo/src/stripe_webhook.py",),
+        project="AppRepo",
+    ),
+    EvaluationQuery(
+        "metadata",
+        "hybrid",
+        "oauth refresh",
+        ("AppRepo/src/oauth_refresh.py",),
+        project="AppRepo",
+    ),
+    EvaluationQuery(
+        "metadata",
+        "hybrid",
+        "rate limiter",
+        ("AppRepo/src/rate_limiter.py",),
+        project="AppRepo",
+    ),
+    EvaluationQuery(
+        "metadata",
+        "hybrid",
+        "retry policy",
+        ("AppRepo/src/retry_policy.py",),
+        project="AppRepo",
+    ),
+    # Threshold & precision queries
+    EvaluationQuery(
+        "threshold",
+        "hybrid",
+        "exponential backoff",
+        ("AppRepo/docs/api_faq.md",),
+        project="AppRepo",
+    ),
+    EvaluationQuery(
+        "threshold",
+        "hybrid",
+        "idempotent schema index",
+        ("CoreDocs/schema_migration.sql",),
+        project="CoreDocs",
+    ),
+)
+
+
+def compare_ranking_before_after(*, local_files_only: bool = True) -> dict[str, EvaluationReport]:
+    """Evaluate baseline vs improved ranking (metadata, diversity, duplicate suppression, thresholds)."""
+    embedder = TextEmbedder(local_files_only=local_files_only)
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        catalog = MetadataStore(base / "catalog.sqlite3")
+        keywords = KeywordChunkStore(base / "catalog.sqlite3")
+        with closing(TextChunkStore(base / "chroma")) as vectors:
+            for project_name, files in RANKING_CORPUS.items():
+                proj_dir = base / "corpus" / project_name
+                for rel_path, content in files.items():
+                    target = proj_dir / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                index_directory(
+                    proj_dir,
+                    catalog,
+                    embedder,
+                    vectors,
+                    project=project_name,
+                    keywords=keywords,
+                )
+
+            configs = {
+                "before_baseline": dict(
+                    metadata_weight=0.0,
+                    diversity_penalty=0.0,
+                    suppress_duplicates=False,
+                    min_score=None,
+                ),
+                "after_improved": dict(
+                    metadata_weight=0.35,
+                    diversity_penalty=0.35,
+                    suppress_duplicates=True,
+                    min_score=0.22,
+                ),
+            }
+
+            reports: dict[str, EvaluationReport] = {}
+            for name, params in configs.items():
+                results: list[QueryEvaluationResult] = []
+                for spec in RANKING_QUERIES:
+                    request = SearchRequest(
+                        query=spec.query,
+                        limit=5,
+                        project=spec.project,
+                        fusion_strategy="weighted_score",
+                        semantic_weight=0.6,
+                        keyword_weight=0.4,
+                        **params,
+                    )
+                    response = hybrid_search(request, lambda: embedder, catalog, vectors, keywords)
+                    retrieved = tuple(
+                        f"{hit.project}/{Path(hit.relative_path).as_posix()}"
+                        for hit in response.results
+                    )
+                    p5, r5, rr, ndcg5 = _compute_metrics(retrieved, spec.expected, k=5)
+                    results.append(
+                        QueryEvaluationResult(
+                            spec=spec,
+                            retrieved=retrieved,
+                            precision_at_5=p5,
+                            recall_at_5=r5,
+                            reciprocal_rank=rr,
+                            ndcg_at_5=ndcg5,
+                        )
+                    )
+                grouped: dict[str, list[QueryEvaluationResult]] = {}
+                for item in results:
+                    grouped.setdefault(item.spec.category, []).append(item)
+                by_category = {cat: _summarize(cat, items) for cat, items in grouped.items()}
+                reports[name] = EvaluationReport(
+                    results=tuple(results),
+                    overall=_summarize("overall", results),
+                    by_category=by_category,
+                )
+            return reports
+
+
+def format_ranking_comparison(reports: dict[str, EvaluationReport]) -> str:
+    lines = [
+        f"Ranking Before vs After Comparison ({len(RANKING_QUERIES)} queries)",
+        f"{'Config':<18} {'Category':<10} {'P@5':>8} {'R@5':>8} {'MRR':>8} {'NDCG@5':>8}",
+        "-" * 65,
+    ]
+    for config_name, report in reports.items():
+        for summary in [*report.by_category.values(), report.overall]:
+            lines.append(
+                f"{config_name:<18} {summary.category:<10} "
+                f"{summary.precision_at_5:>8.3f} {summary.recall_at_5:>8.3f} "
+                f"{summary.mrr:>8.3f} {summary.ndcg_at_5:>8.3f}"
+            )
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     print(format_report(run_evaluation(local_files_only=True)))
     print()
     print(format_comparison_report(compare_semantic_vs_hybrid(local_files_only=True)))
+    print()
+    print(format_ranking_comparison(compare_ranking_before_after(local_files_only=True)))
