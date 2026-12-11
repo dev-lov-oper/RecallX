@@ -185,3 +185,168 @@ class IndexingTest(TestCase):
         self.vectors.upsert.assert_not_called()
         self.embedder.embed_chunks.assert_not_called()
         self.assertEqual([h.file_id for h in keywords.search("legacy_symbol")], [row["id"]])
+
+    def test_incremental_indexing_tracks_changes_and_reuses_sha256_vectors(self):
+        import os
+        from unittest.mock import patch
+        from backend.app.embeddings import EmbeddedChunk
+        from backend.app.indexing import index_directory
+        from backend.app.keyword_store import KeywordChunkStore
+        from backend.app.vector_store import TextChunkStore
+
+        embed_calls: list[list[str]] = []
+
+        class SpyEmbedder:
+            def embed_chunks(self, chunks):
+                chunk_list = list(chunks)
+                embed_calls.append([c.text for c in chunk_list])
+                return [EmbeddedChunk(c, [float(len(c.text))] + [0.1] * 383) for c in chunk_list]
+
+        vectors = TextChunkStore(self.database.parent / "chroma_inc")
+        self.addCleanup(vectors.close)
+        keywords = KeywordChunkStore(self.database)
+        spy = SpyEmbedder()
+        snapshots = []
+
+        self.file.write_text("alpha incremental content", encoding="utf-8")
+        directory_id = index_directory(
+            self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append
+        )
+        self.assertEqual(snapshots[-1].errors, 0)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (1, 0, 0, 0))
+        self.assertEqual(len(embed_calls), 1)
+
+        # Unchanged second scan: no re-embedding
+        snapshots.clear()
+        index_directory(self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (0, 0, 0, 1))
+        self.assertEqual(len(embed_calls), 1)
+
+        # Touch mtime without changing content: detected as modified timestamp, but reuses sha256 vectors
+        stat = self.file.stat()
+        os.utime(self.file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        snapshots.clear()
+        index_directory(self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (0, 1, 0, 0))
+        self.assertEqual(len(embed_calls), 1)
+
+        # Add duplicate-content file: no duplicate embedding computation
+        copy_file = self.root / "copy_of_notes.md"
+        copy_file.write_text("alpha incremental content", encoding="utf-8")
+        snapshots.clear()
+        index_directory(self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (1, 0, 0, 1))
+        self.assertEqual(len(embed_calls), 1)
+
+        # Modify original file: re-embeds only the modified file and removes stale FTS/vector content
+        self.file.write_text("beta updated content", encoding="utf-8")
+        snapshots.clear()
+        index_directory(self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (0, 1, 0, 1))
+        self.assertEqual(len(embed_calls), 2)
+        self.assertEqual(embed_calls[-1], ["beta updated content"])
+
+        # Delete copy_of_notes.md: cleans up Chroma + FTS + SQLite
+        copy_row = next(r for r in self.catalog.files(directory_id) if r["relative_path"] == "copy_of_notes.md")
+        copy_file.unlink()
+        snapshots.clear()
+        index_directory(self.root, self.catalog, spy, vectors, keywords=keywords, on_progress=snapshots.append)
+        self.assertEqual((snapshots[-1].new, snapshots[-1].modified, snapshots[-1].deleted, snapshots[-1].unchanged),
+                         (0, 0, 1, 1))
+        self.assertIsNone(vectors.get(copy_row["id"], 1))
+        self.assertEqual(self.catalog.get_file(copy_row["id"])["status"], "removed")
+        self.assertEqual([h.relative_path for h in keywords.search("alpha")], [])
+
+    def test_incremental_indexing_cleans_all_chroma_collections_and_repairs_consistency(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from PIL import Image
+        from backend.app.embeddings import EmbeddedChunk
+        from backend.app.extractors import ExtractionResult
+        from backend.app.indexing import index_directory
+        from backend.app.keyword_store import KeywordChunkStore
+        from backend.app.vector_store import TextChunkStore
+        from backend.app.visual_store import VisualImageStore
+
+        text_embed_calls = 0
+        clip_embed_calls = 0
+
+        class SpyTextEmbedder:
+            def embed_chunks(self, chunks):
+                nonlocal text_embed_calls
+                text_embed_calls += 1
+                return [EmbeddedChunk(c, [0.1] * 384) for c in chunks]
+
+        class SpyClipEmbedder:
+            def encode_image(self, data):
+                nonlocal clip_embed_calls
+                clip_embed_calls += 1
+                return [0.1] * 512
+
+        def fake_extract(file, data):
+            if file.kind == "image":
+                return ExtractionResult(
+                    status="ok",
+                    text="invoice total 42",
+                    ocr_metadata={"line_count": 1, "mean_confidence": 0.95},
+                )
+            return ExtractionResult(status="ok", text=data.decode("utf-8"))
+
+        buf = BytesIO()
+        Image.new("RGB", (8, 8), color=(10, 20, 30)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        img_file = self.root / "receipt.png"
+        img_file.write_bytes(png_bytes)
+        self.file.write_text("text record", encoding="utf-8")
+
+        vectors = TextChunkStore(self.database.parent / "chroma_all")
+        self.addCleanup(vectors.close)
+        visual_store = VisualImageStore(self.database.parent / "chroma_all")
+        self.addCleanup(visual_store.close)
+        keywords = KeywordChunkStore(self.database)
+
+        with patch("backend.app.indexing.extract_bytes", side_effect=fake_extract):
+            directory_id = index_directory(
+                self.root, self.catalog, SpyTextEmbedder(), vectors,
+                keywords=keywords, clip_embedder=SpyClipEmbedder(), visual_store=visual_store,
+            )
+            self.assertEqual(text_embed_calls, 2)
+            self.assertEqual(clip_embed_calls, 1)
+
+            # Duplicate image reuses both image_ocr and image_visual embeddings without re-embedding
+            img_copy = self.root / "receipt_copy.png"
+            img_copy.write_bytes(png_bytes)
+            index_directory(
+                self.root, self.catalog, SpyTextEmbedder(), vectors,
+                keywords=keywords, clip_embedder=SpyClipEmbedder(), visual_store=visual_store,
+            )
+            self.assertEqual(text_embed_calls, 2)
+            self.assertEqual(clip_embed_calls, 1)
+
+            # Simulate Chroma/SQLite inconsistency: missing vector for indexed file is repaired
+            notes_row = next(r for r in self.catalog.files(directory_id) if r["relative_path"] == "notes.md")
+            vectors.delete_file(notes_row["id"])
+            self.assertIsNone(vectors.get(notes_row["id"], 1))
+            index_directory(
+                self.root, self.catalog, SpyTextEmbedder(), vectors,
+                keywords=keywords, clip_embedder=SpyClipEmbedder(), visual_store=visual_store,
+            )
+            self.assertIsNotNone(vectors.get(notes_row["id"], 1))
+
+            # Delete receipt_copy.png and verify stale records are removed from image_ocr and image_visual
+            copy_row = next(r for r in self.catalog.files(directory_id) if r["relative_path"] == "receipt_copy.png")
+            img_copy.unlink()
+            index_directory(
+                self.root, self.catalog, SpyTextEmbedder(), vectors,
+                keywords=keywords, clip_embedder=SpyClipEmbedder(), visual_store=visual_store,
+            )
+            self.assertIsNone(vectors.get(copy_row["id"], 1))
+            self.assertIsNone(visual_store.get(copy_row["id"]))
+            self.assertNotIn(copy_row["id"], vectors.file_ids())
+            self.assertNotIn(copy_row["id"], visual_store.file_ids())

@@ -162,7 +162,7 @@ class TextChunkStore:
     def count(self) -> int:
         return self._collection.count() + self._ocr_collection.count()
 
-    def upsert(self, items: Iterable[EmbeddedChunk]) -> None:
+    def upsert(self, items: Iterable[EmbeddedChunk], *, sha256: str | None = None) -> None:
         """Insert or update chunks, routing image OCR chunks to the dedicated image_ocr collection."""
         for batch in batched(items, self._batch_size):
             text_batch: list[EmbeddedChunk] = []
@@ -178,12 +178,54 @@ class TextChunkStore:
                 (self._ocr_collection, ocr_batch),
             ):
                 if target_batch:
+                    metadatas = [
+                        ({**_metadata(item.chunk), "sha256": sha256} if sha256 else _metadata(item.chunk))
+                        for item in target_batch
+                    ]
                     collection.upsert(
                         ids=[_id(item.chunk.file_id, item.chunk.chunk_number) for item in target_batch],
                         documents=[item.chunk.text for item in target_batch],
                         embeddings=[item.vector for item in target_batch],
-                        metadatas=[_metadata(item.chunk) for item in target_batch],
+                        metadatas=metadatas,
                     )
+
+    def file_ids(self) -> set[str]:
+        """Return distinct file_ids present across text_chunks and image_ocr."""
+        ids: set[str] = set()
+        for collection in (self._collection, self._ocr_collection):
+            rows = collection.get(include=["metadatas"])
+            for meta in rows.get("metadatas") or ():
+                if meta and meta.get("file_id") is not None:
+                    ids.add(str(meta["file_id"]))
+        return ids
+
+    def get_by_sha256(self, sha256_digest: str, *, kind: str | None = None) -> list[EmbeddedChunk]:
+        """Return stored embedded chunks for the first indexed file matching sha256_digest."""
+        if not sha256_digest:
+            return []
+        collection = self._ocr_collection if kind == "image" else self._collection
+        rows = collection.get(
+            where={"sha256": sha256_digest},
+            include=["documents", "metadatas", "embeddings"],
+        )
+        ids = rows.get("ids") or []
+        if not ids:
+            return []
+        target_file_id: str | None = None
+        matched: list[EmbeddedChunk] = []
+        for doc, meta, vec in zip(rows["documents"], rows["metadatas"], rows["embeddings"]):
+            if not meta:
+                continue
+            row_file_id = str(meta.get("file_id", ""))
+            if target_file_id is None:
+                target_file_id = row_file_id
+            if row_file_id != target_file_id:
+                continue
+            chunk = _restore_chunk(doc, meta)
+            vector = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+            matched.append(EmbeddedChunk(chunk, vector))
+        matched.sort(key=lambda item: item.chunk.chunk_number)
+        return matched
 
     def get(self, file_id: int | str, chunk_number: int) -> EmbeddedChunk | None:
         record_id = _id(file_id, chunk_number)

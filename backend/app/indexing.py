@@ -1,9 +1,10 @@
 """Index one explicitly selected directory using SQLite as the indexing catalog."""
 
 from collections.abc import Callable
-import json
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+from inspect import signature
+import json
 from pathlib import Path
 
 from .chunking import chunk_text
@@ -13,6 +14,7 @@ from .filesystem import read_regular_file
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, SupersededRun
 from .scanner import scan_directory
+from .vector_store import EmbeddedChunk
 from .visual_store import VisualImageRecord, VisualImageStore
 
 
@@ -26,6 +28,10 @@ class IndexProgress:
     path: Path | None = None
     outcome: str | None = None
     error: str | None = None
+    new: int = 0
+    modified: int = 0
+    deleted: int = 0
+    unchanged: int = 0
 
 
 def _sync_visual_record(db, directory_id: int, project_name: str, file_id: str, file,
@@ -74,6 +80,25 @@ def _sync_visual_record(db, directory_id: int, project_name: str, file_id: str, 
     )
 
 
+def _upsert_vectors(vectors, items, *, sha256_digest: str | None = None) -> None:
+    if sha256_digest and "sha256" in signature(vectors.upsert).parameters:
+        vectors.upsert(items, sha256=sha256_digest)
+    else:
+        vectors.upsert(items)
+
+
+def _reuse_or_embed(chunks, digest: str | None, file, embedder, vectors, cached=None):
+    if cached is None and digest and hasattr(vectors, "get_by_sha256"):
+        cached = vectors.get_by_sha256(digest, kind=file.kind)
+    if (
+        isinstance(cached, list)
+        and len(cached) == len(chunks)
+        and all(item.chunk.text == chunk.text for item, chunk in zip(cached, chunks))
+    ):
+        return [EmbeddedChunk(chunk, item.vector) for chunk, item in zip(chunks, cached)]
+    return embedder.embed_chunks(chunks)
+
+
 def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None,
              keywords=None, *, digest=None, project_name=None,
              clip_embedder=None, visual_store=None):
@@ -109,6 +134,12 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                                (file_id, json.dumps(extraction.ocr_metadata)))
                     db.executemany("INSERT INTO ocr_lines(file_id,start_char,end_char,confidence) VALUES (?,?,?,?)",
                                    ((file_id, line.start, line.end, line.confidence) for line in extraction.ocr_lines))
+            content_digest = (digest or sha256(data).hexdigest()) if file is not None and data is not None else None
+            cached_vectors = (
+                vectors.get_by_sha256(content_digest, kind=file.kind)
+                if status == "indexed" and content_digest and hasattr(vectors, "get_by_sha256")
+                else None
+            )
             vectors.delete_file(file_id)
             if visual_store is not None:
                 visual_store.delete_file(file_id)
@@ -118,7 +149,8 @@ def _publish(catalog, run, file_id, vectors, file=None, data=None, embedder=None
                 chunks = list(chunk_text(file, extraction, file_id=file_id))
                 if keywords is not None:
                     keywords.replace_file(file_id, file, chunks, db=db)
-                vectors.upsert(embedder.embed_chunks(chunks))
+                embedded = _reuse_or_embed(chunks, content_digest, file, embedder, vectors, cached=cached_vectors)
+                _upsert_vectors(vectors, embedded, sha256_digest=content_digest)
             if (
                 file is not None
                 and file.kind == "image"
@@ -176,19 +208,38 @@ def _backfill_keywords(file, data, catalog, run, file_id, keywords):
         keywords.replace_file(file_id, file, chunks, db=db)
 
 
+def _backfill_vectors(file, data, digest, file_id, embedder, vectors):
+    extraction = extract_bytes(file, data)
+    if extraction.status not in ("ok", "partial"):
+        return
+    chunks = list(chunk_text(file, extraction, file_id=file_id))
+    if not chunks:
+        return
+    embedded = _reuse_or_embed(chunks, digest, file, embedder, vectors)
+    _upsert_vectors(vectors, embedded, sha256_digest=digest)
+
+
 def _index_file(file, catalog, run, embedder, vectors, keywords=None, fts_file_ids=None,
-                *, project_name=None, clip_embedder=None, visual_store=None, visual_file_ids=None):
+                *, project_name=None, clip_embedder=None, visual_store=None, visual_file_ids=None,
+                vector_file_ids=None, indexed_ids=None):
     try:
         data = read_regular_file(file.path, expected_stat=(file.size_bytes, file.modified_ns))
     except OSError as exc:
         error = f"{type(exc).__name__}: {exc}"
         catalog.observe(run, file, None, error)
-        return "error", error
+        return "error", error, "error"
     digest = sha256(data).hexdigest()
-    file_id, pending = catalog.observe(run, file, digest)
+    file_id, pending, change_kind = catalog.observe_change(run, file, digest)
     if not pending:
         if keywords is not None and fts_file_ids is not None and file_id not in fts_file_ids:
             _backfill_keywords(file, data, catalog, run, file_id, keywords)
+        if (
+            vector_file_ids is not None
+            and indexed_ids is not None
+            and file_id in indexed_ids
+            and file_id not in vector_file_ids
+        ):
+            _backfill_vectors(file, data, digest, file_id, embedder, vectors)
         if (
             file.kind == "image"
             and visual_store is not None
@@ -196,11 +247,12 @@ def _index_file(file, catalog, run, embedder, vectors, keywords=None, fts_file_i
             and file_id not in visual_file_ids
         ):
             _backfill_visual(file, data, digest, catalog, run, file_id, project_name, clip_embedder, visual_store)
-        return "unchanged", None
-    return _publish(
+        return "unchanged", None, "unchanged"
+    status, error = _publish(
         catalog, run, file_id, vectors, file, data, embedder, keywords=keywords,
         digest=digest, project_name=project_name, clip_embedder=clip_embedder, visual_store=visual_store,
     )
+    return status, error, change_kind
 
 
 def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors, *,
@@ -226,9 +278,17 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
         if on_progress is not None:
             on_progress(progress)
 
-    def finished_file(status, error):
-        report(completed=progress.completed + 1, errors=progress.errors + int(error is not None),
-               outcome=status, error=error)
+    def finished_file(status, error, change_kind="unchanged"):
+        report(
+            completed=progress.completed + 1,
+            errors=progress.errors + int(error is not None),
+            outcome=status,
+            error=error,
+            new=progress.new + int(change_kind == "new"),
+            modified=progress.modified + int(change_kind == "modified"),
+            deleted=progress.deleted + int(change_kind == "deleted"),
+            unchanged=progress.unchanged + int(change_kind == "unchanged"),
+        )
 
     try:
         report()
@@ -236,8 +296,18 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
         paths = {file.relative_path for file in discovered}
         existing_rows = catalog.files(run[0])
         indexed_ids = {row["id"] for row in existing_rows if row["status"] == "indexed"}
+        removed_ids = {row["id"] for row in existing_rows if row["status"] == "removed"}
         fts_file_ids = keywords.file_ids() & indexed_ids
-        visual_file_ids = visual_store.file_ids() if visual_store is not None else None
+        raw_vector_ids = vectors.file_ids() if hasattr(vectors, "file_ids") else None
+        vector_file_ids = raw_vector_ids if isinstance(raw_vector_ids, set) else None
+        raw_visual_ids = visual_store.file_ids() if visual_store is not None else None
+        visual_file_ids = raw_visual_ids if isinstance(raw_visual_ids, set) else None
+        if vector_file_ids is not None:
+            for stale_id in removed_ids & vector_file_ids:
+                vectors.delete_file(stale_id)
+        if visual_file_ids is not None and visual_store is not None:
+            for stale_id in removed_ids & visual_file_ids:
+                visual_store.delete_file(stale_id)
         removed = [row for row in existing_rows
                    if row["status"] != "removed" and Path(row["relative_path"]) not in paths]
         report(stage="indexing", total=len(discovered) + len(removed))
@@ -247,15 +317,17 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
                 file, catalog, run, embedder, vectors, keywords=keywords, fts_file_ids=fts_file_ids,
                 project_name=project_name, clip_embedder=clip_embedder,
                 visual_store=visual_store, visual_file_ids=visual_file_ids,
+                vector_file_ids=vector_file_ids, indexed_ids=indexed_ids,
             ))
         for row in removed:
             report(stage="removing", path=Path(row["relative_path"]), outcome=None, error=None)
             with catalog.write(run) as db:
                 db.execute("UPDATE files SET status='pending',error=NULL WHERE id=?", (row["id"],))
-            finished_file(*_publish(
+            status, error = _publish(
                 catalog, run, row["id"], vectors, keywords=keywords,
                 project_name=project_name, clip_embedder=clip_embedder, visual_store=visual_store,
-            ))
+            )
+            finished_file(status, error, "deleted")
     except SupersededRun:
         report(stage="superseded", outcome=None, error="A newer scan owns this directory")
         raise

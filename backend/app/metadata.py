@@ -254,8 +254,8 @@ class MetadataStore:
                 for target in directories
             )]
 
-    def observe(self, run, file, digest, error=None):
-        """Commit pending before any vector mutation. Return ID and whether work is needed."""
+    def observe_change(self, run, file, digest, error=None) -> tuple[str, bool, str]:
+        """Commit pending before any vector mutation. Return (file_id, pending, change_kind)."""
         with self.write(run) as db:
             key = os.path.normcase(file.relative_path)
             old = db.execute("SELECT * FROM files WHERE directory_id=? AND path_key=?",
@@ -266,6 +266,14 @@ class MetadataStore:
                          old["modified_ns"] == file.modified_ns and
                          old["relative_path"] == str(file.relative_path))
             status = "error" if error else old["status"] if unchanged else "pending"
+            if error:
+                change_kind = "error"
+            elif unchanged:
+                change_kind = "unchanged"
+            elif old is None or old["status"] == "removed":
+                change_kind = "new"
+            else:
+                change_kind = "modified"
             db.execute("""
                 INSERT INTO files(id,directory_id,relative_path,path_key,size_bytes,modified_ns,
                                   sha256,generation,status,error) VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -275,4 +283,9 @@ class MetadataStore:
                     status=excluded.status,error=excluded.error
             """, (file_id, run[0], str(file.relative_path), key, file.size_bytes,
                   file.modified_ns, digest, run[1], status, error))
-            return file_id, status == "pending"
+            return file_id, status == "pending", change_kind
+
+    def observe(self, run, file, digest, error=None):
+        """Commit pending before any vector mutation. Return ID and whether work is needed."""
+        file_id, pending, _ = self.observe_change(run, file, digest, error=error)
+        return file_id, pending
