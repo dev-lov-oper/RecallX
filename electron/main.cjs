@@ -54,8 +54,16 @@ function isAllowedAppUrl(targetUrl) {
   if (typeof targetUrl !== 'string' || targetUrl.length === 0) {
     return false;
   }
-  if (DEV_SERVER_URL && targetUrl.startsWith(DEV_SERVER_URL)) {
-    return true;
+  if (DEV_SERVER_URL) {
+    try {
+      const targetOrigin = new URL(targetUrl).origin;
+      const devOrigin = new URL(DEV_SERVER_URL).origin;
+      if (targetOrigin === devOrigin) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
   }
   return targetUrl.startsWith('file://');
 }
@@ -176,6 +184,9 @@ const MAX_API_TIMEOUT_MS = 60000;
 
 function isAllowedApiPath(rawPath) {
   if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > 2048) {
+    return false;
+  }
+  if (/[\x00-\x1f\x7f#]/.test(rawPath) || /%2e%2e/i.test(rawPath)) {
     return false;
   }
   if (!rawPath.startsWith('/') || rawPath.startsWith('//') || rawPath.includes('..')) {

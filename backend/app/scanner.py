@@ -16,9 +16,36 @@ SOURCE = set(
     ".vue .svelte .lua .r .dart".split()
 )
 IMAGE = {".png", ".jpg", ".jpeg", ".webp"}
-EXCLUDED = {"node_modules", "build", "dist", "__pycache__"}
-PRIVATE_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials",
-                 "secrets", "passwords", "private_key"}
+EXCLUDED = {"node_modules", "build", "dist", "__pycache__", "venv", "site-packages"}
+PRIVATE_NAMES = {
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "credentials", "secrets", "secret", "passwords", "password",
+    "private_key", "api_key", "apikey", "token", "tokens",
+    "master_key", "htpasswd", "netrc", "shadow",
+}
+PRIVATE_EXTENSIONS = {
+    ".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".jks",
+    ".ppk", ".ovpn", ".env", ".crt", ".der", ".csr", ".tfstate",
+}
+PRIVATE_SUFFIXES = ("_secret", "_secrets", "_credentials", "_private_key", "_apikey", "_api_key")
+
+
+def is_sensitive_filename(filename: str) -> bool:
+    """Return True if filename matches known secret, key, credential, or env file patterns."""
+    cf = filename.casefold()
+    if cf.startswith(".") or cf in EXCLUDED:
+        return True
+    if cf.startswith("~$") and cf.endswith(".docx"):
+        return True
+    if cf.endswith(".tfstate.backup") or cf.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):
+        return True
+    ext = Path(cf).suffix
+    if ext in PRIVATE_EXTENSIONS:
+        return True
+    stem = cf.split(".", 1)[0]
+    if stem in PRIVATE_NAMES or stem.endswith(PRIVATE_SUFFIXES):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -90,7 +117,7 @@ def _walk(root, directory, fd, files, strict):
                     extension = path.suffix.casefold()
                     if extension not in TEXT and extension not in SOURCE and extension not in IMAGE and extension not in (".pdf", ".docx"):
                         continue
-                    if name.split(".", 1)[0] in PRIVATE_NAMES:
+                    if is_sensitive_filename(entry.name):
                         continue
                     kind = "source" if extension in SOURCE else "image" if extension in IMAGE else "text"
                     files.append(ScannedFile(path, path.relative_to(root),
@@ -136,7 +163,7 @@ def scan_file(root: Path | str, path: Path | str) -> ScannedFile | None:
     extension = file_path.suffix.casefold()
     if extension not in TEXT and extension not in SOURCE and extension not in IMAGE and extension not in (".pdf", ".docx"):
         return None
-    if name.split(".", 1)[0] in PRIVATE_NAMES:
+    if is_sensitive_filename(file_path.name):
         return None
     kind = "source" if extension in SOURCE else "image" if extension in IMAGE else "text"
     return ScannedFile(file_path, relative, kind, extension, info.st_size, info.st_mtime_ns)

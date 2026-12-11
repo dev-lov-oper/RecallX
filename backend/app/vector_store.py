@@ -196,6 +196,8 @@ class TextChunkStore:
         """Return distinct file_ids present across text_chunks and image_ocr."""
         ids: set[str] = set()
         for collection in (self._collection, self._ocr_collection):
+            if collection.count() == 0:
+                continue
             rows = collection.get(include=["metadatas"])
             for meta in rows.get("metadatas") or ():
                 if meta and meta.get("file_id") is not None:
@@ -207,6 +209,8 @@ class TextChunkStore:
         if not sha256_digest:
             return []
         collection = self._ocr_collection if kind == "image" else self._collection
+        if collection.count() == 0:
+            return []
         rows = collection.get(
             where={"sha256": sha256_digest},
             include=["documents", "metadatas", "embeddings"],
@@ -233,6 +237,8 @@ class TextChunkStore:
     def get(self, file_id: int | str, chunk_number: int) -> EmbeddedChunk | None:
         record_id = _id(file_id, chunk_number)
         for collection in (self._collection, self._ocr_collection):
+            if collection.count() == 0:
+                continue
             rows = collection.get(ids=[record_id], include=["documents", "metadatas", "embeddings"])
             if rows["ids"]:
                 chunk = _restore_chunk(rows["documents"][0], rows["metadatas"][0])

@@ -145,6 +145,11 @@ class MetadataStore:
             if "duplicate_of" not in file_columns:
                 db.execute("ALTER TABLE files ADD COLUMN duplicate_of TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)")
+        if os.name != "nt":
+            try:
+                os.chmod(self.database, 0o600)
+            except OSError:
+                pass
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=30)

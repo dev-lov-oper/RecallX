@@ -551,8 +551,8 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
     def index_project(request: IndexProjectRequest) -> IndexProjectResponse:
         get_encoder, catalog, vectors = resources()
         target = Path(request.path)
-        if not target.is_dir():
-            raise HTTPException(422, f"Directory does not exist: {request.path}")
+        if not target.is_absolute() or ".." in target.parts or target.is_symlink() or not target.is_dir():
+            raise HTTPException(422, f"Directory must be an existing non-symlink absolute path: {request.path}")
         errors = 0
 
         def track(event):
@@ -592,8 +592,8 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
         get_encoder, catalog, vectors = resources()
         get_clip, visual = visual_resources()
         target = Path(request.path)
-        if not target.is_dir():
-            raise HTTPException(422, f"Directory does not exist: {request.path}")
+        if not target.is_absolute() or ".." in target.parts or target.is_symlink() or not target.is_dir():
+            raise HTTPException(422, f"Directory must be an existing non-symlink absolute path: {request.path}")
         executor = getattr(app.state, "index_executor", None)
         jobs = getattr(app.state, "index_jobs", None)
         jobs_lock = getattr(app.state, "index_jobs_lock", None)
@@ -677,7 +677,9 @@ def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = Tru
         return IndexJobStatusResponse(**initial)
 
     @app.get("/projects/index/jobs/{job_id}")
-    def get_index_job(job_id: str) -> IndexJobStatusResponse:
+    def get_index_job(
+        job_id: str = ApiPath(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
+    ) -> IndexJobStatusResponse:
         jobs = getattr(app.state, "index_jobs", None)
         jobs_lock = getattr(app.state, "index_jobs_lock", None)
         if jobs is None or jobs_lock is None:

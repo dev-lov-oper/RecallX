@@ -17,7 +17,7 @@ from watchdog.observers import Observer
 from .indexing import index_directory, sync_file_change
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore
-from .scanner import EXCLUDED, IMAGE, PRIVATE_NAMES, SOURCE, TEXT
+from .scanner import EXCLUDED, IMAGE, SOURCE, TEXT, is_sensitive_filename
 from .visual_store import VisualImageStore
 
 _SUPPORTED_EXTENSIONS = TEXT | SOURCE | IMAGE | {".pdf", ".docx"}
@@ -42,7 +42,7 @@ def _is_candidate_path(root: Path, candidate: Path) -> bool:
         return False
     if candidate.suffix.casefold() not in _SUPPORTED_EXTENSIONS:
         return False
-    if name.split(".", 1)[0] in PRIVATE_NAMES:
+    if is_sensitive_filename(candidate.name):
         return False
     return True
 
