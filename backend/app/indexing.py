@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from inspect import signature
@@ -324,7 +325,7 @@ def _backfill_vectors(file, data, digest, file_id, embedder, vectors):
 
 def _index_file(file, catalog, run, embedder, vectors, keywords=None, fts_file_ids=None,
                 *, project_name=None, clip_embedder=None, visual_store=None, visual_file_ids=None,
-                vector_file_ids=None, indexed_ids=None):
+                vector_file_ids=None, indexed_ids=None, ocr_doc_ids=None):
     try:
         data = read_regular_file(file.path, expected_stat=(file.size_bytes, file.modified_ns))
     except OSError as exc:
@@ -334,10 +335,12 @@ def _index_file(file, catalog, run, embedder, vectors, keywords=None, fts_file_i
     digest = sha256(data).hexdigest()
     file_id, pending, change_kind = catalog.observe_change(run, file, digest)
     if not pending:
-        if keywords is not None and fts_file_ids is not None and file_id not in fts_file_ids:
+        expects_text = (file.kind != "image") or (ocr_doc_ids is None) or (file_id in ocr_doc_ids)
+        if expects_text and keywords is not None and fts_file_ids is not None and file_id not in fts_file_ids:
             _backfill_keywords(file, data, catalog, run, file_id, keywords)
         if (
-            vector_file_ids is not None
+            expects_text
+            and vector_file_ids is not None
             and indexed_ids is not None
             and file_id in indexed_ids
             and file_id not in vector_file_ids
@@ -403,6 +406,10 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
         existing_rows = catalog.files(run[0])
         indexed_ids = {row["id"] for row in existing_rows if row["status"] == "indexed"}
         removed_ids = {row["id"] for row in existing_rows if row["status"] == "removed"}
+        with closing(catalog._connect()) as conn:
+            ocr_doc_ids = {
+                r["file_id"] for r in conn.execute("SELECT file_id FROM ocr_documents").fetchall()
+            }
         fts_file_ids = keywords.file_ids() & indexed_ids
         raw_vector_ids = vectors.file_ids() if hasattr(vectors, "file_ids") else None
         vector_file_ids = raw_vector_ids if isinstance(raw_vector_ids, set) else None
@@ -490,6 +497,7 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
                     project_name=project_name, clip_embedder=clip_embedder,
                     visual_store=visual_store, visual_file_ids=visual_file_ids,
                     vector_file_ids=vector_file_ids, indexed_ids=indexed_ids,
+                    ocr_doc_ids=ocr_doc_ids,
                 ))
                 continue
 
