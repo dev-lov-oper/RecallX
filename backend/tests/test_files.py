@@ -63,7 +63,7 @@ class FileNavigationTest(TestCase):
 
             with patch("backend.app.main.TextEmbedder") as model:
                 model.return_value.embed_query.return_value = _vec()
-                with TestClient(create_app(data)) as client:
+                with TestClient(create_app(data, enable_watcher=False)) as client:
                     # Metadata endpoint returns validated path, URI, and project info.
                     meta_resp = client.get(f"/files/{app_id}")
                     self.assertEqual(meta_resp.status_code, 200)

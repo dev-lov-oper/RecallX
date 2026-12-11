@@ -1,5 +1,6 @@
 """Index one explicitly selected directory using SQLite as the indexing catalog."""
 
+import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -13,7 +14,7 @@ from .extractors import extract_bytes
 from .filesystem import read_regular_file
 from .keyword_store import KeywordChunkStore
 from .metadata import MetadataStore, SupersededRun
-from .scanner import scan_directory
+from .scanner import scan_directory, scan_file
 from .vector_store import EmbeddedChunk
 from .visual_store import VisualImageRecord, VisualImageStore
 
@@ -342,3 +343,74 @@ def index_directory(root: Path | str, catalog: MetadataStore, embedder, vectors,
     report(stage="completed_with_errors" if error else "completed", path=None, outcome=None,
            error=error)
     return run[0]
+
+
+def sync_file_change(
+    root: Path | str,
+    target_path: Path | str,
+    catalog: MetadataStore,
+    embedder,
+    vectors,
+    *,
+    keywords: KeywordChunkStore | None = None,
+    clip_embedder=None,
+    visual_store: VisualImageStore | None = None,
+) -> tuple[str, str | None]:
+    """Incrementally index or remove one changed path under an authorized root."""
+    root_path = Path(root).resolve()
+    candidate = Path(target_path).resolve()
+    try:
+        relative_path = candidate.relative_to(root_path)
+    except ValueError:
+        return "ignored", None
+    if not relative_path.parts:
+        return "ignored", None
+
+    if keywords is None:
+        keywords = KeywordChunkStore(catalog.database)
+
+    dir_row = catalog.get_directory(root_path)
+    if dir_row is None or dir_row["status"] == "indexing":
+        index_directory(
+            root_path,
+            catalog,
+            embedder,
+            vectors,
+            keywords=keywords,
+            clip_embedder=clip_embedder,
+            visual_store=visual_store,
+        )
+        return "reconciled", None
+
+    run = (dir_row["id"], dir_row["generation"])
+    project_name = dir_row["project"] or Path(dir_row["path"]).name or dir_row["path"]
+    scanned = scan_file(root_path, candidate)
+    if scanned is not None:
+        status, error, _ = _index_file(
+            scanned,
+            catalog,
+            run,
+            embedder,
+            vectors,
+            keywords=keywords,
+            project_name=project_name,
+            clip_embedder=clip_embedder,
+            visual_store=visual_store,
+        )
+        return status, error
+
+    existing = catalog.get_file_by_path(dir_row["id"], relative_path)
+    if existing is not None and existing["status"] != "removed":
+        with catalog.write(run) as db:
+            db.execute("UPDATE files SET status='pending',error=NULL WHERE id=?", (existing["id"],))
+        return _publish(
+            catalog,
+            run,
+            existing["id"],
+            vectors,
+            keywords=keywords,
+            project_name=project_name,
+            clip_embedder=clip_embedder,
+            visual_store=visual_store,
+        )
+    return "ignored", None

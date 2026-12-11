@@ -186,10 +186,24 @@ class MetadataStore:
         with closing(self._connect()) as db:
             return db.execute("SELECT * FROM directories ORDER BY id").fetchall()
 
+    def get_directory(self, root: Path | str):
+        with closing(self._connect()) as db:
+            return db.execute(
+                "SELECT * FROM directories WHERE path_key=?",
+                (os.path.normcase(str(Path(root).resolve())),),
+            ).fetchone()
+
     def files(self, directory_id):
         with closing(self._connect()) as db:
             return db.execute("SELECT * FROM files WHERE directory_id=? ORDER BY path_key",
                               (directory_id,)).fetchall()
+
+    def get_file_by_path(self, directory_id: int, relative_path: Path | str):
+        with closing(self._connect()) as db:
+            return db.execute(
+                "SELECT * FROM files WHERE directory_id=? AND path_key=?",
+                (directory_id, os.path.normcase(str(relative_path))),
+            ).fetchone()
 
     def get_file(self, file_id: str):
         """Look up a Chroma hit's current indexing state and selected root."""

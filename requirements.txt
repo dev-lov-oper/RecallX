@@ -7,3 +7,4 @@ python-docx==1.2.0
 Pillow==12.2.0
 paddlepaddle==3.3.1
 paddleocr==3.8.0
+watchdog==6.0.0

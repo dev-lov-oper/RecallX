@@ -46,6 +46,7 @@ from .search import (
 )
 from .vector_store import TextChunkStore
 from .visual_store import VisualImageStore
+from .watcher import DirectoryWatcherService
 
 
 def _parse_query_int_or_str(raw: str) -> int | str:
@@ -303,6 +304,17 @@ class SuggestionsListResponse(BaseModel):
     suggestions: list[SuggestionResponse]
 
 
+class WatcherStatusResponse(BaseModel):
+    running: bool
+    watched_directories: list[str]
+    pending_debounce: int
+    queued_tasks: int
+    active_tasks: int
+    processed_events: int
+    errors: int
+    last_error: str | None = None
+
+
 class FileMetadataResponse(BaseModel):
     file_id: str
     directory_id: int
@@ -357,7 +369,7 @@ def _row_to_project_info(row: sqlite3.Row) -> ProjectInfo:
     )
 
 
-def create_app(data_dir: Path | str | None = None) -> FastAPI:
+def create_app(data_dir: Path | str | None = None, *, enable_watcher: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         directory = Path(data_dir or os.environ.get("RECALLX_DATA_DIR") or "data")
@@ -396,7 +408,21 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
             app.state.history_store = history
             app.state.visual_store = visual_store
             app.state.clip_encoder = get_clip
-            yield
+            watcher = DirectoryWatcherService(
+                catalog,
+                get_encoder,
+                vectors,
+                keywords=keywords,
+                get_clip=get_clip,
+                visual_store=visual_store,
+            )
+            app.state.watcher = watcher
+            if enable_watcher:
+                watcher.start()
+            try:
+                yield
+            finally:
+                watcher.stop()
 
     app = FastAPI(title="RecallX API", lifespan=lifespan)
 
@@ -504,19 +530,31 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
 
         def execute():
             get_clip, visual = visual_resources()
-            try:
-                directory_id = index_directory(
-                    target, catalog, get_encoder(), vectors,
-                    project=request.project, keywords=keyword_store(),
-                    clip_embedder=get_clip, visual_store=visual, on_progress=track,
-                )
-            except (ValueError, NotADirectoryError, PermissionError) as exc:
-                raise HTTPException(422, str(exc)) from exc
+            watcher = getattr(app.state, "watcher", None)
+            lock = watcher.root_lock(target) if watcher is not None else Lock()
+            with lock:
+                try:
+                    directory_id = index_directory(
+                        target, catalog, get_encoder(), vectors,
+                        project=request.project, keywords=keyword_store(),
+                        clip_embedder=get_clip, visual_store=visual, on_progress=track,
+                    )
+                except (ValueError, NotADirectoryError, PermissionError) as exc:
+                    raise HTTPException(422, str(exc)) from exc
+            if watcher is not None and getattr(watcher, "_running", False):
+                watcher.watch_directory(target)
             row, = catalog.project_summaries(directory_id)
             info = _row_to_project_info(row)
             return IndexProjectResponse(**info.model_dump(), errors=errors)
 
         return _run_backend(execute)
+
+    @app.get("/watcher/status")
+    def watcher_status() -> WatcherStatusResponse:
+        watcher = getattr(app.state, "watcher", None)
+        if watcher is None:
+            raise HTTPException(503, "RecallX directory watcher service is not initialized.")
+        return WatcherStatusResponse(**watcher.status())
 
     @app.post("/search")
     def search_chunks(request: SearchRequest) -> SearchResponse:

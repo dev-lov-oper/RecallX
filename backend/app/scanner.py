@@ -100,3 +100,43 @@ def _walk(root, directory, fd, files, strict):
                 if strict:
                     raise
                 continue
+
+
+def scan_file(root: Path | str, path: Path | str) -> ScannedFile | None:
+    """Validate and describe one regular file under root, or return None if excluded/unsupported."""
+    root_path = Path(root).resolve()
+    file_path = Path(path).resolve()
+    try:
+        relative = file_path.relative_to(root_path)
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    for part in relative.parts[:-1]:
+        cf = part.casefold()
+        if cf.startswith(".") or cf in EXCLUDED:
+            return None
+        if os.name == "nt" and _is_reserved_windows_name(part):
+            return None
+    name = file_path.name.casefold()
+    if name.startswith(".") or name in EXCLUDED:
+        return None
+    if name.startswith("~$") and name.endswith(".docx"):
+        return None
+    if os.name == "nt" and _is_reserved_windows_name(file_path.name):
+        return None
+    try:
+        info = file_path.lstat()
+    except OSError:
+        return None
+    if _redirect(info) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    extension = file_path.suffix.casefold()
+    if extension not in TEXT and extension not in SOURCE and extension not in IMAGE and extension not in (".pdf", ".docx"):
+        return None
+    if name.split(".", 1)[0] in PRIVATE_NAMES:
+        return None
+    kind = "source" if extension in SOURCE else "image" if extension in IMAGE else "text"
+    return ScannedFile(file_path, relative, kind, extension, info.st_size, info.st_mtime_ns)
